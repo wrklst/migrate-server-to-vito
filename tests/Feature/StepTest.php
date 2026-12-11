@@ -36,7 +36,18 @@ beforeEach(function () {
     Storage::fake('local');
     backUp($this->a);
 
+    // Steps that prepare a server read the public SSH key of the machine the tool runs on. The tests bring their own.
+    $this->realHome = $_SERVER['HOME'] ?? null;
+    $_SERVER['HOME'] = sys_get_temp_dir().'/migrator-test-home';
+    File::ensureDirectoryExists($_SERVER['HOME'].'/.ssh');
+    File::put($_SERVER['HOME'].'/.ssh/id_ed25519.pub', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY migrator-tests');
+
     $this->plan = (new PlanBuilder)->build(PlanStrategy::InPlace, collect([$this->a, $this->b]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+});
+
+afterEach(function () {
+    File::deleteDirectory($_SERVER['HOME']);
+    $_SERVER['HOME'] = $this->realHome;
 });
 
 function step(StepType $type, ?Server $target = null): MigrationStep

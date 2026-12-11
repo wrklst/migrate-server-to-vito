@@ -1,0 +1,302 @@
+<?php
+
+namespace App\Services;
+
+use App\Enums\Panel;
+use App\Exceptions\StepBlocked;
+use App\Models\Server;
+use App\Models\Site;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use RuntimeException;
+
+/**
+ * The copy of a site on this machine that the site is restored from after its server was rebuilt: all files as one
+ * archive, the database as one dump, and a manifest that says what is in them.
+ *
+ * Files travel as a tar archive and are never unpacked here: the file system of this machine may not tell upper
+ * from lower case, and it knows nothing about the owners on the server. Every archive is checked after it arrived,
+ * because once the server is wiped there is nothing to fetch it from again.
+ */
+class SiteBackup
+{
+    public static function directory(Site $site, Server $server): string
+    {
+        return Storage::disk('local')->path('site-backups/'.Str::slug($server->name).'-'.str_replace('.', '-', $server->ip_address).'/'.$site->domain);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public static function manifest(Site $site, Server $server): ?array
+    {
+        $file = self::directory($site, $server).'/manifest.json';
+
+        return is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
+    }
+
+    /**
+     * Whether the backup on this machine was taken after the site went offline and is still complete.
+     */
+    public static function isFinal(Site $site, Server $server, ?Carbon $offlineSince): bool
+    {
+        $manifest = self::manifest($site, $server);
+        $directory = self::directory($site, $server);
+
+        return $manifest !== null
+            && ($manifest['final'] ?? false)
+            && $offlineSince !== null
+            && Carbon::parse($manifest['taken_at'])->gte($offlineSince)
+            && is_file("{$directory}/files.tar.gz") && filesize("{$directory}/files.tar.gz") === ($manifest['files']['archive_bytes'] ?? -1)
+            && (! ($manifest['database']['saved'] ?? false) || (is_file("{$directory}/db.sql.gz") && filesize("{$directory}/db.sql.gz") === ($manifest['database']['archive_bytes'] ?? -1)));
+    }
+
+    /**
+     * Save the files and the database of a site as it is on its SpinupWP server right now.
+     *
+     * @param  array{name: string, user: string, password: string, host: string}|null  $database  The database of a site that is not
+     *                                                                                            WordPress, as found in its configuration.
+     * @return array<string, mixed> The manifest.
+     */
+    public function take(Site $site, Server $server, bool $final, ?array $database = null): array
+    {
+        set_time_limit(0);
+
+        $started = now();
+        $directory = self::directory($site, $server);
+        $path = TransferScript::sitePath(Panel::SpinupWp, $site);
+        $root = dirname($path);
+        $folder = basename($path);
+        $user = $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
+        $ssh = $this->sshCommand($server, $user);
+
+        File::ensureDirectoryExists($directory);
+
+        $facts = $this->facts($server, $user, $path, $site, $database);
+        $free = disk_free_space($directory);
+
+        // The archives are compressed, but pictures and videos hardly shrink, so the full size has to fit.
+        if ($free !== false && $free < $facts['bytes'] * 1.1 + 1024 ** 3) {
+            throw new StepBlocked(sprintf('%s needs %s on this machine, and only %s are free in %s.', $site->domain, bytes((int) ($facts['bytes'] * 1.1)), bytes((int) $free), $directory));
+        }
+
+        $credentials = $database;
+        $database = ['saved' => false, 'tables' => 0, 'archive_bytes' => 0];
+
+        if ($facts['tables'] > 0) {
+            $file = "{$directory}/db.sql.gz";
+            $export = $site->is_wordpress
+                ? "cd {$path} && wp db export - --single-transaction --skip-plugins --skip-themes"
+                : self::mysql('mysqldump --single-transaction --no-tablespaces', $credentials).' '.escapeshellarg($credentials['name']);
+
+            $this->download($ssh, "set -o pipefail\n{$export} | gzip -c", $file);
+
+            $created = (int) trim(Process::timeout(3600)->run(['bash', '-c', 'gunzip -c '.escapeshellarg($file).' | grep -c "^CREATE TABLE"'])->output());
+            $ending = Process::timeout(3600)->run(['bash', '-c', 'gunzip -c '.escapeshellarg($file).' | tail -c 300'])->output();
+
+            if ($created < $facts['tables'] || ! str_contains($ending, 'Dump completed')) {
+                throw new RuntimeException("The database dump of {$site->domain} is incomplete: {$created} of {$facts['tables']} tables, ".(str_contains($ending, 'Dump completed') ? 'finished' : 'not finished').'.');
+            }
+
+            $database = ['saved' => true, 'tables' => $created, 'archive_bytes' => filesize($file), 'name' => $credentials['name'] ?? null];
+        }
+
+        $file = "{$directory}/files.tar.gz";
+
+        // tar answers 1 when a file changed while it was read, which a running site does all the time.
+        $this->download($ssh, "tar -C {$root} -cf - {$folder} | gzip -1; s=\${PIPESTATUS[0]}; [ \$s -le 1 ]", $file);
+
+        $entries = (int) trim(Process::timeout(7200)->run(['bash', '-c', 'set -o pipefail; tar -tzf '.escapeshellarg($file).' | grep -cv "/$"'])->throw()->output());
+
+        // A running site gains and loses files while it is saved. Once it is offline, nothing may be missing.
+        if ($final ? $entries < $facts['files'] : $entries < $facts['files'] * 0.98) {
+            throw new RuntimeException("The file archive of {$site->domain} holds {$entries} files, the server has {$facts['files']}.");
+        }
+
+        $manifest = [
+            'domain' => $site->domain,
+            'server' => $server->name,
+            'ip_address' => $server->ip_address,
+            'site_user' => $user,
+            'remote_path' => $path,
+            'final' => $final,
+            'taken_at' => now()->toIso8601String(),
+            'seconds' => (int) $started->diffInSeconds(now()),
+            'files' => ['count' => $entries, 'bytes' => $facts['bytes'], 'archive_bytes' => filesize($file)],
+            'database' => $database,
+        ];
+
+        File::put("{$directory}/manifest.json", json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        return $manifest;
+    }
+
+    /**
+     * Put the backup on the rebuilt server, now managed by Vito: files into the directory of the new site, the dump
+     * into its new database, and the new database credentials into the configuration of the site.
+     *
+     * @param  string  $databaseUser  The user the site logs in to its database with.
+     * @param  bool  $keepGitConfig  Vito cloned the site from its repository: its own remote and deploy key stay in place.
+     * @return array{files: int, tables: int}
+     */
+    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false): array
+    {
+        set_time_limit(0);
+
+        $manifest = self::manifest($site, $origin) ?? throw new StepBlocked("There is no backup of {$site->domain} on this machine.");
+        $directory = self::directory($site, $origin);
+        $ssh = $this->sshCommand($target, TransferScript::loginUser(Panel::Vito));
+        $stage = 'migrate-restore/'.$site->domain;
+        $folder = basename($manifest['remote_path']);
+
+        $this->upload("{$ssh} ".escapeshellarg("rm -rf {$stage} && mkdir -p {$stage} && cat > {$stage}/files.tar.gz"), "{$directory}/files.tar.gz");
+
+        if ($manifest['database']['saved']) {
+            $this->upload("{$ssh} ".escapeshellarg("cat > {$stage}/db.sql.gz"), "{$directory}/db.sql.gz");
+        }
+
+        // WordPress gets the credentials of its new database written into wp-config.php. Any other application keeps
+        // its configuration untouched: its database is created again with the name, user and password it had.
+        $credentials = $site->is_wordpress
+            ? "C=\$(find {$path} -maxdepth 2 -name wp-config.php | head -n 1)\n[ -n \"\$C\" ] && sed -i -E \"s/(define\\( *'DB_NAME', *)'[^']*'/\\1'{$database}'/; s/(define\\( *'DB_USER', *)'[^']*'/\\1'{$databaseUser}'/; s/(define\\( *'DB_PASSWORD', *)'[^']*'/\\1'{$password}'/; s/(define\\( *'DB_HOST', *)'[^']*'/\\1'localhost'/\" \"\$C\""
+            : 'true';
+        $saveGit = $keepGitConfig ? "[ -f {$path}/.git/config ] && cp {$path}/.git/config \$S/git-config" : 'true';
+        $restoreGit = $keepGitConfig ? "[ -f \$S/git-config ] && [ -d {$path}/.git ] && cp \$S/git-config {$path}/.git/config" : 'true';
+        $login = $manifest['database']['saved']
+            ? self::mysql('mysql', ['user' => $databaseUser, 'password' => $password, 'host' => 'localhost']).' '.escapeshellarg($database)." -e 'SELECT 1' > /dev/null || { echo 'login-failed'; exit 0; }"
+            : 'true';
+
+        // Root unpacks the archive, so owners and modes arrive as they were; the site user of Vito takes them over.
+        $script = <<<BASH
+        set -euo pipefail
+        S=\$(eval echo ~\${SUDO_USER:-\$USER})/{$stage}
+        mkdir -p \$S/unpacked && tar -xzf \$S/files.tar.gz -C \$S/unpacked
+        {$saveGit}
+        rsync -a --delete \$S/unpacked/{$folder}/ {$path}/
+        {$restoreGit}
+        FILES=\$(find {$path} ! -type d | wc -l | tr -d ' ')
+        # The note that kept the site offline for the move does not come along.
+        find {$path} -maxdepth 3 -name .maintenance -exec grep -l 'Vito migrator' {} + 2>/dev/null | xargs -r rm -f
+        if [ -f \$S/db.sql.gz ]; then gunzip -c \$S/db.sql.gz | mysql {$database}; fi
+        {$credentials}
+        chown -R {$user}:{$user} {$path}
+        rm -rf \$S
+        # The site has to be able to log in with what its configuration says.
+        {$login}
+        echo "files=\$FILES tables=\$(mysql -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{$database}'")"
+        BASH;
+
+        $output = Process::timeout(7200)->input($script)->run("{$ssh} 'sudo bash -s'")->throw()->output();
+
+        if (str_contains($output, 'login-failed')) {
+            throw new RuntimeException("{$site->domain} was restored, but the user {$databaseUser} cannot log in to the database {$database} with the password of the site.");
+        }
+
+        if (preg_match('/files=(\d+) tables=(\d+)/', $output, $found) !== 1) {
+            throw new RuntimeException("The restore of {$site->domain} did not report what it put in place.");
+        }
+
+        [$files, $tables] = [(int) $found[1], (int) $found[2]];
+
+        if ($files < $manifest['files']['count'] || $tables < $manifest['database']['tables']) {
+            throw new RuntimeException("{$site->domain} was not restored completely: {$files} of {$manifest['files']['count']} files, {$tables} of {$manifest['database']['tables']} tables.");
+        }
+
+        return ['files' => $files, 'tables' => $tables];
+    }
+
+    /**
+     * Keep WordPress from serving and changing anything while its last backup is taken. The file answers every
+     * request with "briefly unavailable"; unlike the one WordPress writes during updates it does not expire.
+     */
+    public function takeOffline(Site $site, Server $server): string
+    {
+        if (! $site->is_wordpress) {
+            return "{$site->domain} is not a WordPress site and stays reachable until the server is rebuilt. Changes made until then are not in the backup.";
+        }
+
+        $path = TransferScript::sitePath(Panel::SpinupWp, $site);
+        $script = "cd {$path} && D=\$(wp eval 'echo ABSPATH;' --skip-plugins --skip-themes) && [ -d \"\$D\" ]"
+            ." && printf '<?php \$upgrading = time(); // Vito migrator: offline for the move to Vito\\n' > \"\$D/.maintenance\" && echo offline";
+
+        $output = Process::timeout(120)->input($script)->run($this->sshCommand($server, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp)).' bash -s')->throw()->output();
+
+        if (! str_contains($output, 'offline')) {
+            throw new RuntimeException("{$site->domain} could not be taken offline.");
+        }
+
+        return "{$site->domain} answers with \"briefly unavailable for scheduled maintenance\".";
+    }
+
+    /**
+     * How much there is to save: the number and size of the files and the number of database tables.
+     *
+     * @param  array{name: string, user: string, password: string, host: string}|null  $database
+     * @return array{files: int, bytes: int, tables: int}
+     */
+    public function facts(Server $server, string $user, string $path, Site $site, ?array $database = null): array
+    {
+        $tables = match (true) {
+            $site->is_wordpress => "\$(cd {$path} && wp db tables --all-tables --skip-plugins --skip-themes 2>/dev/null | wc -l | tr -d ' ')",
+            $database !== null => '$('.self::mysql('mysql -N', $database).' '.escapeshellarg($database['name'])." -e 'SHOW TABLES' 2>/dev/null | wc -l | tr -d ' ')",
+            default => '0',
+        };
+        $script = "[ -d {$path} ] || exit 3\necho \"files=\$(find {$path} ! -type d | wc -l | tr -d ' ') kilobytes=\$(du -sk {$path} | cut -f1) tables={$tables}\"";
+
+        $output = Process::timeout(900)->input($script)->run($this->sshCommand($server, $user).' bash -s')->throw()->output();
+
+        if (preg_match('/files=(\d+) kilobytes=(\d+) tables=(\d+)/', $output, $found) !== 1) {
+            throw new RuntimeException("{$site->domain} could not be measured on {$server->name}.");
+        }
+
+        // A WordPress site without tables means its database could not be read, not that there is nothing to save.
+        if (($site->is_wordpress || $database !== null) && (int) $found[3] === 0) {
+            throw new RuntimeException("The database of {$site->domain} could not be read on {$server->name}, so the site cannot be saved.");
+        }
+
+        return ['files' => (int) $found[1], 'bytes' => (int) $found[2] * 1024, 'tables' => (int) $found[3]];
+    }
+
+    /**
+     * A MySQL client command that logs in with the given credentials. The password travels in the environment of
+     * the command, not on its command line.
+     *
+     * @param  array{user: string, password: string, host: string}  $credentials
+     */
+    private static function mysql(string $command, array $credentials): string
+    {
+        [$host, $port] = array_pad(explode(':', $credentials['host'] ?: 'localhost'), 2, null);
+
+        return 'MYSQL_PWD='.escapeshellarg($credentials['password'])." {$command} -h ".escapeshellarg($host).($port ? ' -P '.(int) $port : '').' -u '.escapeshellarg($credentials['user']);
+    }
+
+    /**
+     * Run a script with bash on the server and write its output to a file. The file is only kept when the script
+     * succeeded and gzip agrees with what arrived.
+     */
+    private function download(string $ssh, string $script, string $file): void
+    {
+        $part = "{$file}.part";
+
+        Process::timeout(6 * 3600)->input($script)->run(['bash', '-c', "{$ssh} bash -s > ".escapeshellarg($part)])->throw();
+        Process::timeout(3600)->run(['gzip', '-t', $part])->throw();
+
+        File::move($part, $file);
+    }
+
+    private function upload(string $command, string $file): void
+    {
+        Process::timeout(6 * 3600)->run(['bash', '-c', "{$command} < ".escapeshellarg($file)])->throw();
+    }
+
+    /**
+     * The command that opens a shell for the user on the server; scripts are passed to it on standard input.
+     */
+    protected function sshCommand(Server $server, string $user): string
+    {
+        return "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -p {$server->ssh_port} {$user}@{$server->ip_address}";
+    }
+}

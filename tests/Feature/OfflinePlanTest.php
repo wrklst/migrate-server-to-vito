@@ -1,0 +1,634 @@
+<?php
+
+use App\Enums\Panel;
+use App\Enums\PlanStrategy;
+use App\Enums\Provider;
+use App\Enums\StepStatus;
+use App\Enums\StepType;
+use App\Models\Connection;
+use App\Models\DnsRecord;
+use App\Models\MigrationStep;
+use App\Models\Server;
+use App\Models\SetupItem;
+use App\Models\Site;
+use App\Services\ConfigBackup;
+use App\Services\PlanBuilder;
+use App\Services\SetupAudit;
+use App\Services\SiteBackup;
+use App\Services\TransferScript;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Sleep;
+
+beforeEach(function () {
+    Connection::for(Provider::SpinupWp)->fill(['credentials' => ['token' => 's']])->save();
+    Connection::for(Provider::Hetzner)->fill(['credentials' => ['accounts' => [['id' => 'p1', 'name' => 'One', 'token' => 'h1']]]])->save();
+    Connection::for(Provider::Bunny)->fill(['credentials' => ['accounts' => [['id' => 'b1', 'name' => 'Main', 'token' => 'b']]]])->save();
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v']])->save();
+
+    Storage::fake('local');
+
+    $this->server = Server::factory()->create(['name' => 'solo', 'ip_address' => '203.0.113.9', 'spinupwp_id' => 1, 'hetzner_id' => 501, 'hetzner_project' => 'p1']);
+    $this->shop = Site::factory()->on($this->server)->create(['domain' => 'shop.example', 'additional_domains' => ['www.shop.example'], 'site_user' => 'shop', 'spinupwp_id' => 10, 'is_wordpress' => true]);
+    $this->blog = Site::factory()->on($this->server)->create(['domain' => 'blog.example', 'site_user' => 'blog', 'spinupwp_id' => 11, 'is_wordpress' => true]);
+
+    // The DNS of these sites still points at the server, and stays that way.
+    DnsRecord::query()->create(['provider' => 'bunny', 'zone_id' => 'z1', 'zone_domain' => 'shop.example', 'record_id' => 'r1', 'fqdn' => 'shop.example', 'type' => 'A', 'value' => '203.0.113.9', 'ttl' => 300]);
+
+    $this->plan = (new PlanBuilder)->build(PlanStrategy::Offline, collect([$this->server]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+});
+
+function offlineStep(StepType $type, ?Site $site = null): MigrationStep
+{
+    return MigrationStep::query()->where('type', $type)->when($site, fn ($query) => $query->where('site_id', $site->id))->orderBy('position')->firstOrFail();
+}
+
+function offlineFinish(StepType ...$types): void
+{
+    MigrationStep::query()->whereIn('type', $types)->get()->each(fn (MigrationStep $step) => $step->fill(['status' => StepStatus::Done, 'completed_at' => now()])->save());
+}
+
+/**
+ * Put a backup of the site on this machine as the backup step leaves it.
+ */
+function savedBackup(Site $site, Server $server, bool $final = true, ?string $takenAt = null): void
+{
+    $directory = SiteBackup::directory($site, $server);
+
+    File::ensureDirectoryExists($directory);
+    File::put("{$directory}/files.tar.gz", str_repeat('f', 500));
+    File::put("{$directory}/db.sql.gz", str_repeat('d', 300));
+    File::put("{$directory}/manifest.json", json_encode([
+        'domain' => $site->domain, 'server' => $server->name, 'remote_path' => "/sites/{$site->domain}/files", 'final' => $final,
+        'taken_at' => $takenAt ?? now()->addSecond()->toIso8601String(), 'seconds' => 40,
+        'files' => ['count' => 120, 'bytes' => 9000, 'archive_bytes' => 500],
+        'database' => ['saved' => true, 'tables' => 12, 'archive_bytes' => 300],
+    ]));
+}
+
+function configBackup(Server $server): void
+{
+    $path = ConfigBackup::path($server);
+    $source = dirname($path).'/source-'.$server->id;
+
+    foreach (['etc/nginx/nginx.conf', 'runtime/nginx.txt', 'sites/shop.example/wp-config.php'] as $name) {
+        File::ensureDirectoryExists(dirname("{$source}/{$name}"));
+        File::put("{$source}/{$name}", str_repeat('x', 2000));
+    }
+
+    exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
+}
+
+test('a server is rebuilt where it stands: settings and a rehearsal first, then offline, backup, rebuild and restore', function () {
+    $types = $this->plan->steps()->get()->map(fn (MigrationStep $step) => $step->type->value)->all();
+
+    expect($types)->toBe([
+        'capture_setup', 'backup_site',
+        'capture_setup', 'backup_site',
+        'backup_config', 'take_offline', 'final_backup', 'snapshot', 'remove_from_panel', 'rebuild_server', 'authorize_key', 'add_to_vito', 'wait_vito_ready',
+        'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+        'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+    ])
+        ->and($types)->not->toContain('switch_dns')->not->toContain('verify_empty')
+        ->and($this->shop->refresh()->target_server_id)->toBe($this->server->id)
+        ->and($this->plan->steps()->get()->pluck('round_title')->unique()->all())->toBe(['Rebuild solo in place']);
+});
+
+test('one spinupwp server is enough, a parking server or a forge server is refused', function () {
+    $forge = Server::factory()->create(['panel' => Panel::Forge, 'forge_id' => 5]);
+    $vito = Server::factory()->onVito()->create();
+
+    expect(fn () => (new PlanBuilder)->build(PlanStrategy::Offline, collect([$this->server]), $vito))->toThrow(InvalidArgumentException::class, 'needs no server to park')
+        ->and(fn () => (new PlanBuilder)->build(PlanStrategy::Offline, collect([$forge])))->toThrow(InvalidArgumentException::class, 'only built for servers managed by SpinupWP');
+
+    $this->post(route('plan.store'), ['strategy' => 'offline', 'servers' => [$this->server->id], 'order' => [$this->server->id => 1]])->assertSessionHasErrors('vito_project');
+});
+
+test('the settings of a running site are recorded on this machine before anything else', function () {
+    Http::fake(['api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', 'page_cache' => ['enabled' => true, 'duration' => 4, 'duration_unit' => 'h'], 'cron' => ['enabled' => true, 'interval' => 5]]])]);
+    Process::fake(fn () => Process::result(json_encode(['ini' => ['memory_limit' => '512M'], 'pm' => 'static', 'children' => 20, 'modules' => ['imagick', 'redis']])."\n---CRONTAB---\n*/5 * * * * cd /sites/shop.example/files/ && wp cron event run"));
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('Nginx page cache')->toContain('memory_limit=512M')->toContain('pm=static with 20 processes')->toContain('Cron entries of the site user: 1.')
+        ->and($step->metaValue('probe'))->toMatchArray(['pm' => 'static', 'children' => 20]);
+
+    $recorded = json_decode(File::get(SiteBackup::directory($this->shop, $this->server).'/setup.json'), true);
+
+    expect($recorded['spinupwp']['page_cache']['duration'])->toBe(4)
+        ->and($recorded['running']['modules'])->toBe(['imagick', 'redis'])
+        ->and(collect($recorded['setup'])->pluck('key'))->toContain('page_cache', 'cron');
+});
+
+test('a site with setup that is not carried over stops the server before anything goes offline', function () {
+    Http::fake(['api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', 'disabled_at' => '2026-11-01T00:00:00Z']])]);
+    Process::fake();
+
+    $this->post(route('steps.run', $capture = offlineStep(StepType::CaptureSetup, $this->shop)));
+
+    expect($capture->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Stopped: shop.example')->toContain('Disabled site');
+
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::BackupConfig);
+
+    $this->post(route('steps.run', $offline = offlineStep(StepType::TakeOffline)), ['confirmation' => 'solo']);
+
+    expect($offline->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Stopped: solo')->toContain('shop.example: Disabled site');
+    Process::assertNothingRan();
+});
+
+test('sites only go offline with the server name typed in and after every site was recorded and rehearsed', function () {
+    Process::fake(fn () => Process::result('offline'));
+    offlineFinish(StepType::BackupConfig);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::TakeOffline)), ['confirmation' => 'wrong']);
+    expect($step->refresh())->status->toBe(StepStatus::Pending);
+
+    $this->post(route('steps.run', $step), ['confirmation' => 'solo']);
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Record the settings and rehearse the backup of every site first')->toContain('blog.example');
+    Process::assertNothingRan();
+
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite);
+
+    $this->post(route('steps.run', $step), ['confirmation' => 'solo']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('shop.example answers with "briefly unavailable');
+    // The note never expires, unlike the one WordPress writes for its own updates.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, '$upgrading = time();') && str_contains((string) $process->command, 'shop@203.0.113.9'));
+});
+
+test('a site is saved as one archive of its files and one dump of its database, and both are checked', function () {
+    Process::fake(function ($process) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('z', str_contains($found[1], 'db.sql') ? 300 : 500));
+        }
+
+        return match (true) {
+            str_contains((string) $process->input, 'kilobytes=') => Process::result('files=120 kilobytes=9 tables=12'),
+            str_contains($command, 'grep -c "^CREATE TABLE"') => Process::result('12'),
+            str_contains($command, 'tail -c 300') => Process::result('-- Dump completed on 2026-12-11'),
+            str_contains($command, 'tar -tzf') => Process::result('120'),
+            default => Process::result(''),
+        };
+    });
+    offlineFinish(StepType::CaptureSetup);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::BackupSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('shop.example: 120 files')->toContain('database with 12 tables')->toContain('offline at least this long');
+
+    $manifest = SiteBackup::manifest($this->shop, $this->server);
+
+    expect($manifest)->final->toBeFalse()->files->toMatchArray(['count' => 120, 'archive_bytes' => 500])->database->toMatchArray(['saved' => true, 'tables' => 12])
+        ->and(SiteBackup::isFinal($this->shop, $this->server, now()->subHour()))->toBeFalse();
+
+    Process::assertRan(fn ($process) => is_array($process->command) && str_contains((string) $process->input, 'wp db export - --single-transaction') && str_contains(implode(' ', $process->command), 'shop@203.0.113.9'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'tar -C /sites/shop.example -cf - files'));
+});
+
+test('a dump that is cut off or misses tables is not accepted as a backup', function () {
+    Process::fake(function ($process) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], 'z');
+        }
+
+        return match (true) {
+            str_contains((string) $process->input, 'kilobytes=') => Process::result('files=120 kilobytes=9 tables=12'),
+            str_contains($command, 'grep -c "^CREATE TABLE"') => Process::result('7'),
+            default => Process::result(''),
+        };
+    });
+    offlineFinish(StepType::CaptureSetup);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::BackupSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('7 of 12 tables')
+        ->and(SiteBackup::manifest($this->shop, $this->server))->toBeNull();
+});
+
+test('a wordpress site whose database cannot be read is not saved as a site without database', function () {
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'kilobytes=') ? Process::result('files=120 kilobytes=9 tables=0') : Process::result(''));
+    offlineFinish(StepType::CaptureSetup);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::BackupSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('The database of shop.example could not be read')
+        ->and(SiteBackup::manifest($this->shop, $this->server))->toBeNull();
+});
+
+test('the last backup is taken site by site after the sites went offline', function () {
+    Process::fake(function ($process) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('z', str_contains($found[1], 'db.sql') ? 300 : 500));
+        }
+
+        return match (true) {
+            str_contains((string) $process->input, 'kilobytes=') => Process::result('files=120 kilobytes=9 tables=12'),
+            str_contains($command, 'grep -c "^CREATE TABLE"') => Process::result('12'),
+            str_contains($command, 'tail -c 300') => Process::result('-- Dump completed'),
+            str_contains($command, 'tar -tzf') => Process::result('120'),
+            default => Process::result(''),
+        };
+    });
+    // A rehearsal from before does not count.
+    savedBackup($this->blog, $this->server, final: false);
+    savedBackup($this->shop, $this->server, final: true, takenAt: now()->subDay()->toIso8601String());
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::BackupConfig, StepType::TakeOffline);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::FinalBackup)));
+    expect($step->refresh())->status->toBe(StepStatus::Waiting)->output->toContain('1 of 2 sites are saved');
+
+    $this->post(route('steps.run', $step));
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Every site is saved in its last state')
+        ->and(SiteBackup::manifest($this->blog, $this->server)['final'])->toBeTrue();
+});
+
+test('a server is never wiped without a complete backup of every site taken after it went offline', function () {
+    Sleep::fake();
+    Http::fake(['api.hetzner.cloud/*' => Http::response(['action' => ['id' => 1], 'root_password' => 'pw'])]);
+    configBackup($this->server);
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::BackupConfig, StepType::TakeOffline, StepType::FinalBackup, StepType::Snapshot, StepType::RemoveFromPanel);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->get()->each(fn ($step) => $step->fill(['meta' => ['probe' => ['ini' => [], 'pm' => 'dynamic', 'children' => 5, 'modules' => [], 'crontab' => '']]])->save());
+
+    $rebuild = offlineStep(StepType::RebuildServer);
+    $run = fn () => $this->post(route('steps.run', $rebuild), ['confirmation' => 'solo']);
+
+    // No backups at all.
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('no complete backup taken after the sites went offline for blog.example, shop.example');
+
+    // One site saved, the other only rehearsed before it went offline.
+    savedBackup($this->shop, $this->server);
+    savedBackup($this->blog, $this->server, final: false);
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('blog.example')->not->toContain('shop.example');
+
+    // Saved, but the archive on this machine is not what the manifest describes.
+    savedBackup($this->blog, $this->server);
+    File::put(SiteBackup::directory($this->blog, $this->server).'/files.tar.gz', 'cut off');
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending);
+
+    Http::assertNothingSent();
+
+    // Everything is there: the server is rebuilt although its sites and DNS still point at it.
+    savedBackup($this->blog, $this->server);
+    $run();
+
+    expect($rebuild->refresh())->status->toBe(StepStatus::Done)->and($this->server->refresh()->panel)->toBe(Panel::Wiped);
+    Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/servers/501/actions/rebuild');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/actions/change_protection') && $request['rebuild'] === true && $request['delete'] === true);
+});
+
+test('a server whose site settings were not recorded is not wiped', function () {
+    Http::fake();
+    configBackup($this->server);
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::BackupConfig, StepType::TakeOffline, StepType::FinalBackup, StepType::Snapshot, StepType::RemoveFromPanel);
+    savedBackup($this->shop, $this->server);
+    savedBackup($this->blog, $this->server);
+
+    $this->post(route('steps.run', $rebuild = offlineStep(StepType::RebuildServer)), ['confirmation' => 'solo']);
+
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('the settings of')->toContain('were not recorded');
+    Http::assertNothingSent();
+});
+
+test('a site is restored from this machine with the database credentials of the new server', function () {
+    Http::fake(['vito.test/*' => Http::sequence()->push(['data' => [['id' => 9, 'status' => 'installing']]])->push(['data' => [['id' => 9, 'status' => 'ready']]])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'information_schema') ? Process::result('files=121 tables=12') : Process::result(''));
+    savedBackup($this->shop, $this->server);
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3, 'spinupwp_id' => null]);
+    offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'path' => '/home/shop/shop.example', 'user' => 'shop', 'database' => 'shop', 'database_password' => 'secretpw']])->save();
+
+    // Vito is still creating the user and the directory of the site: nothing is uploaded yet.
+    $this->post(route('steps.run', $step = offlineStep(StepType::RestoreSite, $this->shop)));
+    expect($step->refresh())->status->toBe(StepStatus::Waiting)->output->toContain('Vito is still installing the site');
+    Process::assertNothingRan();
+
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Restored 121 files and 12 database tables to /home/shop/shop.example')
+        ->and($this->shop->refresh())->vito_id->toBe(9)->spinupwp_id->toBeNull()->current_server_id->toBe($this->server->id);
+
+    Process::assertRan(fn ($process) => is_array($process->command) && str_contains(implode(' ', $process->command), 'cat > migrate-restore/shop.example/files.tar.gz') && str_contains(implode(' ', $process->command), 'vito@203.0.113.9'));
+    Process::assertRan(fn ($process) => collect(['rsync -a --delete $S/unpacked/files/ /home/shop/shop.example/', 'mysql shop', "'secretpw'", 'chown -R shop:shop /home/shop/shop.example', "grep -l 'Vito migrator'"])
+        ->every(fn ($needle) => str_contains((string) $process->input, $needle)));
+});
+
+test('a restore that puts back fewer files or tables than were saved fails', function () {
+    Http::fake(['vito.test/*' => Http::response(['data' => [['id' => 9, 'status' => 'ready']]])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'information_schema') ? Process::result('files=80 tables=12') : Process::result(''));
+    savedBackup($this->shop, $this->server);
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'path' => '/home/shop/shop.example', 'user' => 'shop', 'database' => 'shop', 'database_password' => 'pw']])->save();
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::RestoreSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('80 of 120 files')
+        ->and($this->shop->refresh()->vito_id)->toBeNull();
+});
+
+test('the restored site is set up from the recorded settings and gets its certificate over http', function () {
+    Http::fake(['vito.test/*' => Http::response(['id' => 9])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'certbot certonly --webroot') ? Process::result('issued') : Process::result(''));
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    SetupItem::query()->create(['server_id' => $this->server->id, 'site_id' => $this->shop->id, 'key' => 'page_cache', 'support' => 'automatic', 'data' => ['duration' => 4, 'duration_unit' => 'h']]);
+    offlineStep(StepType::CaptureSetup, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['probe' => ['ini' => ['memory_limit' => '512M', 'post_max_size' => '64M'], 'pm' => 'static', 'children' => 20, 'modules' => ['imagick'], 'crontab' => '*/5 * * * * cd /sites/shop.example/files/ && wp cron event run']]])->save();
+    offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'path' => '/home/shop/shop.example']])->save();
+    offlineStep(StepType::RestoreSite, $this->shop)->fill(['status' => StepStatus::Done])->save();
+
+    $this->post(route('steps.run', $configure = offlineStep(StepType::ConfigureSite, $this->shop)));
+
+    expect($configure->refresh())->status->toBe(StepStatus::Done)->output->toContain('pm=static with 20 processes')->toContain('issued over HTTP')->toContain('Page cache: 4h');
+
+    // The old server is gone: nothing is read from it, and no DNS record is touched for the certificate.
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, '---CRONTAB---'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'certbot certonly --webroot -w /home/shop/shop.example -d shop.example -d www.shop.example'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'memory_limit = 512M') && str_contains((string) $process->input, '*/5 * * * * cd /home/shop/shop.example/ && wp cron event run'));
+    Http::assertNotSent(fn ($request) => str_contains($request->url(), 'bunny'));
+
+    offlineStep(StepType::VerifySite, $this->shop)->fill(['status' => StepStatus::Done])->save();
+    $this->post(route('steps.run', $finish = offlineStep(StepType::EnableSsl, $this->shop)));
+
+    expect($finish->refresh())->status->toBe(StepStatus::Done)->output->toContain('Cron entries of the site user are installed');
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, '--force-renewal'));
+});
+
+/**
+ * A certificate with its key as SpinupWP's server would have it, put into the configuration backup of the server.
+ */
+function backedUpCertificate(Server $server, array $names, int $days = 60): void
+{
+    $key = openssl_pkey_new(['private_key_bits' => 2048]);
+    $config = tempnam(sys_get_temp_dir(), 'cnf');
+    file_put_contents($config, "[req]\ndistinguished_name=dn\n[dn]\n[ext]\nsubjectAltName=".implode(',', array_map(fn ($name) => "DNS:{$name}", $names))."\n");
+    $csr = openssl_csr_new(['commonName' => $names[0]], $key, ['config' => $config]);
+    $certificate = openssl_csr_sign($csr, null, $key, $days, ['config' => $config, 'x509_extensions' => 'ext']);
+    openssl_x509_export($certificate, $fullchain);
+    openssl_pkey_export($key, $privkey);
+    unlink($config);
+
+    $path = ConfigBackup::path($server);
+    $source = dirname($path).'/cert-source-'.$server->id;
+
+    foreach (['etc/nginx/nginx.conf' => 'x', "sites/{$names[0]}/certificate/fullchain.pem" => $fullchain, "sites/{$names[0]}/certificate/privkey.pem" => $privkey] as $name => $content) {
+        File::ensureDirectoryExists(dirname("{$source}/{$name}"));
+        File::put("{$source}/{$name}", $content);
+    }
+
+    exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
+}
+
+/**
+ * Answers for the commands of the setup on the target; reading the backup on this machine really runs.
+ */
+function certificateProcesses(string $targetState, bool $issues): Closure
+{
+    return function ($process) use ($targetState, $issues) {
+        $input = (string) $process->input;
+
+        if (is_array($process->command) && $process->command[0] === 'tar') {
+            exec(implode(' ', array_map('escapeshellarg', $process->command)).' 2>/dev/null', $lines);
+
+            return Process::result(implode("\n", $lines));
+        }
+
+        return match (true) {
+            str_contains($input, 'echo own; elif') => Process::result($targetState),
+            str_contains($input, 'echo carried || echo own') => Process::result('carried'),
+            str_contains($input, 'certbot certonly --webroot') && str_contains($input, 'sed -i') => Process::result($issues ? 'replaced' : 'failed'),
+            default => Process::result(''),
+        };
+    };
+}
+
+function readyToConfigure(Server $server, Site $site): MigrationStep
+{
+    $server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    offlineStep(StepType::CaptureSetup, $site)->fill(['status' => StepStatus::Done, 'meta' => ['probe' => ['ini' => ['post_max_size' => '64M'], 'pm' => 'dynamic', 'children' => 5, 'modules' => [], 'crontab' => '']]])->save();
+    offlineStep(StepType::CreateSite, $site)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'path' => '/home/shop/shop.example']])->save();
+    offlineStep(StepType::RestoreSite, $site)->fill(['status' => StepStatus::Done])->save();
+
+    return offlineStep(StepType::ConfigureSite, $site);
+}
+
+test('a restored site answers with the certificate it had on spinupwp, which is then replaced by a new one', function () {
+    Http::fake(['vito.test/*' => Http::response(['id' => 9])]);
+    backedUpCertificate($this->server, ['shop.example', 'www.shop.example']);
+    Process::fake(certificateProcesses('none', issues: true));
+
+    $this->post(route('steps.run', $step = readyToConfigure($this->server, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('The certificate the site had on SpinupWP is in place, valid until')->toContain('A new certificate was issued over HTTP and replaced it');
+
+    // The vhost goes live with the old certificate first; only then Let's Encrypt is asked.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'cat > /etc/ssl/vito-migrator/shop.example/privkey.pem') && str_contains((string) $process->input, 'PRIVATE KEY'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'ssl_certificate /etc/ssl/vito-migrator/shop.example/fullchain.pem;'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "sed -i 's#/etc/ssl/vito-migrator/shop.example/#/etc/letsencrypt/live/shop.example/#g'"));
+});
+
+test('when no new certificate is issued the site keeps the old one and the last step asks again', function () {
+    Http::fake(['vito.test/*' => Http::response(['id' => 9])]);
+    backedUpCertificate($this->server, ['shop.example', 'www.shop.example']);
+    Process::fake(certificateProcesses('none', issues: false));
+
+    $this->post(route('steps.run', $step = readyToConfigure($this->server, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('! A new certificate could not be issued yet');
+
+    offlineStep(StepType::VerifySite, $this->shop)->fill(['status' => StepStatus::Done])->save();
+    $this->post(route('steps.run', $finish = offlineStep(StepType::EnableSsl, $this->shop)));
+
+    expect($finish->refresh())->status->toBe(StepStatus::Failed)->output->toContain('which does not renew');
+});
+
+test('a certificate that expires soon or misses a hostname of the site is not carried over', function (array $names, int $days) {
+    backedUpCertificate($this->server, $names, $days);
+
+    expect(ConfigBackup::certificate($this->server, $this->shop))->toBeNull();
+})->with([
+    'misses www' => [['shop.example'], 60],
+    'expires tomorrow' => [['shop.example', 'www.shop.example'], 1],
+]);
+
+/**
+ * A plan for a server with one site that is not WordPress: a PHP application deployed from GitHub with its own database.
+ */
+function applicationPlan(Server $server): Site
+{
+    $app = Site::factory()->on($server)->create(['domain' => 'app.example', 'site_user' => 'appuser', 'spinupwp_id' => 12, 'is_wordpress' => false, 'php_version' => '8.3']);
+    SetupItem::query()->create(['server_id' => $server->id, 'site_id' => $app->id, 'key' => 'git', 'support' => 'automatic', 'data' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main', 'push_enabled' => true, 'deploy_script' => "composer install\nnpm install"]]);
+    SetupItem::query()->create(['server_id' => $server->id, 'site_id' => $app->id, 'key' => 'backups', 'support' => 'manual', 'data' => ['files' => true, 'database' => true, 'paths_to_exclude' => "node_modules\n/files/vendor", 'storage_provider' => ['bucket' => 'old-bucket'], 'schedule' => ['daily' => ['retention_period' => 3], 'monthly' => ['retention_period' => 120]]]]);
+
+    (new PlanBuilder)->build(PlanStrategy::Offline, collect([$server]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+
+    return $app;
+}
+
+test('sites that are not wordpress are set up like the others, and backups end the plan as a step done by hand', function () {
+    $app = applicationPlan($this->server);
+
+    expect(MigrationStep::query()->where('site_id', $app->id)->orderBy('position')->get()->map(fn ($step) => $step->type->value)->all())
+        ->toBe(['capture_setup', 'backup_site', 'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl']);
+
+    $last = MigrationStep::query()->orderByDesc('position')->first();
+
+    expect($last)->type->toBe(StepType::SetupBackups)->round_title->toBe('Set up backups in Vito')
+        ->and($last->type->isManual())->toBeTrue();
+
+    $this->get(route('plan.show'))->assertOk();
+
+    expect(TransferScript::backups($this->server))
+        ->toContain('- app.example (user appuser): files and database; daily, kept 3 days; monthly, kept 120 days. Excluded: node_modules, /files/vendor.')
+        ->toContain('bucket old-bucket');
+});
+
+test('the database of an application is found in its configuration and settles what spinupwp does not tell', function () {
+    $app = applicationPlan($this->server);
+    Http::fake(['api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77], 'git' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main']]])]);
+    Process::fake(fn ($process) => match (true) {
+        str_contains((string) $process->input, 'DISCOVER') => Process::result("\n".json_encode(['database' => ['name' => 'cti', 'user' => 'cti_user', 'password' => "p'w\"1", 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php']])),
+        default => Process::result(json_encode(['ini' => ['memory_limit' => '256M'], 'pm' => 'dynamic', 'children' => 5, 'modules' => []])."\n---CRONTAB---\n"),
+    });
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $app)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Database cti (user cti_user, 9 tables), found in app/Config.php')
+        ->and($step->metaValue('database'))->toMatchArray(['name' => 'cti', 'user' => 'cti_user'])
+        ->and($app->refresh()->database_name)->toBe('cti')
+        ->and(SetupItem::query()->where('site_id', $app->id)->blocking()->count())->toBe(0);
+});
+
+test('an application whose database is not found stays stopped', function () {
+    $app = applicationPlan($this->server);
+    Http::fake(['api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77]]])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'DISCOVER') ? Process::result("\n".json_encode(['database' => null, 'files' => 3, 'tried' => 0])) : Process::result(''));
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $app)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Stopped: app.example')->toContain('Database unknown');
+});
+
+test('an application is saved with its own database login and comes back with the same name, user and password', function () {
+    $app = applicationPlan($this->server);
+    $credentials = ['name' => 'cti', 'user' => 'cti_user', 'password' => 'pw1', 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php'];
+    offlineStep(StepType::CaptureSetup, $app)->fill(['status' => StepStatus::Done, 'meta' => ['database' => $credentials, 'probe' => null]])->save();
+
+    Process::fake(function ($process) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('z', str_contains($found[1], 'db.sql') ? 300 : 500));
+        }
+
+        return match (true) {
+            str_contains((string) $process->input, 'kilobytes=') => Process::result('files=40 kilobytes=9 tables=9'),
+            str_contains($command, 'grep -c "^CREATE TABLE"') => Process::result('9'),
+            str_contains($command, 'tail -c 300') => Process::result('-- Dump completed'),
+            str_contains($command, 'tar -tzf') => Process::result('40'),
+            str_contains((string) $process->input, 'information_schema') => Process::result('files=40 tables=9'),
+            default => Process::result(''),
+        };
+    });
+
+    $this->post(route('steps.run', $backup = offlineStep(StepType::BackupSite, $app)));
+
+    expect($backup->refresh())->status->toBe(StepStatus::Done)->output->toContain('database with 9 tables');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "MYSQL_PWD='pw1' mysqldump --single-transaction --no-tablespaces -h '127.0.0.1' -u 'cti_user' 'cti'"));
+
+    // On the rebuilt server.
+    Http::fake([
+        'vito.test/api/projects/3/source-controls*' => Http::response(['data' => [['id' => 1, 'name' => 'Acme', 'provider' => 'github-app']]]),
+        'vito.test/*/sites*' => fn ($request) => $request->method() === 'GET'
+            ? Http::response(['data' => [['id' => 9, 'status' => 'ready']]])
+            : Http::response(['id' => 9, 'path' => '/home/appuser/app.example']),
+        'vito.test/*' => Http::response(['id' => 5]),
+    ]);
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+
+    $this->post(route('steps.run', $create = offlineStep(StepType::CreateSite, $app)));
+
+    expect($create->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('Database cti with the user cti_user')->toContain('connected to acme/callmonitor (main) through the source control "Acme"')->toContain('! Push-to-deploy was on in SpinupWP')
+        ->and($create->metaValue('git'))->toBeTrue();
+
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/databases') && $request['name'] === 'cti' && $request['username'] === 'cti_user' && $request['password'] === 'pw1');
+    Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/sites') && $request['type'] === 'php' && $request['repository'] === 'acme/callmonitor' && $request['source_control'] === 1 && $request['branch'] === 'main');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/sites/9/deployment-script') && $request['script'] === "cd \$SITE_PATH\ngit pull origin \$BRANCH\ncomposer install\nnpm install");
+
+    savedBackup($app, $this->server);
+    File::put(SiteBackup::directory($app, $this->server).'/manifest.json', json_encode(['remote_path' => '/sites/app.example/files', 'final' => true, 'taken_at' => now()->toIso8601String(), 'files' => ['count' => 40, 'archive_bytes' => 500], 'database' => ['saved' => true, 'tables' => 9, 'archive_bytes' => 300]]));
+
+    $this->post(route('steps.run', $restore = offlineStep(StepType::RestoreSite, $app)));
+
+    expect($restore->refresh())->status->toBe(StepStatus::Done);
+
+    Process::assertRan(fn ($process) => collect(['gunzip -c $S/db.sql.gz | mysql cti', "MYSQL_PWD='pw1' mysql -h 'localhost' -u 'cti_user' 'cti' -e 'SELECT 1'", 'cp /home/appuser/app.example/.git/config $S/git-config', 'cp $S/git-config /home/appuser/app.example/.git/config'])
+        ->every(fn ($needle) => str_contains((string) $process->input, $needle))
+        // The configuration of the application is left alone.
+        && ! str_contains((string) $process->input, 'sed -i'));
+});
+
+test('a repository without a matching source control in vito still gives a site, with a warning', function () {
+    $app = applicationPlan($this->server);
+    Http::fake(['vito.test/api/projects/3/source-controls*' => Http::response(['data' => [['id' => 2, 'name' => 'someone-else']]]), 'vito.test/*' => Http::response(['id' => 9])]);
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+
+    $this->post(route('steps.run', $create = offlineStep(StepType::CreateSite, $app)));
+
+    expect($create->refresh())->status->toBe(StepStatus::Done)->output->toContain('! acme/callmonitor could not be connected')->toContain('The site has no database on its server')
+        ->and($create->metaValue('git'))->toBeFalse();
+
+    Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/sites') && $request['type'] === 'php-blank');
+    Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/databases'));
+});
+
+test('a password protected site is only set up with its password file, and asks for the password again', function () {
+    Http::fake(['vito.test/*' => Http::response(['id' => 9])]);
+    SetupItem::query()->create(['server_id' => $this->server->id, 'site_id' => $this->shop->id, 'key' => 'basic_auth', 'support' => 'automatic', 'data' => ['enabled' => true, 'username' => 'preview']]);
+    Process::fake(certificateProcesses('own', issues: true));
+
+    $this->post(route('steps.run', $step = readyToConfigure($this->server, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('its password file is not in the configuration backup');
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, 'sites-available'));
+
+    // The configuration backup holds the file.
+    $path = ConfigBackup::path($this->server);
+    $source = dirname($path).'/auth-source';
+    File::ensureDirectoryExists("{$source}/sites/shop.example");
+    File::ensureDirectoryExists("{$source}/etc/nginx");
+    File::put("{$source}/etc/nginx/nginx.conf", 'x');
+    File::put("{$source}/sites/shop.example/htpasswd", 'preview:$apr1$abc$defghijklmnop');
+    exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
+
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('password protection with the users it had');
+
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'cat > /etc/nginx/htpasswd/shop.example') && str_contains((string) $process->input, 'preview:$apr1$abc$defghijklmnop'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'auth_basic_user_file /etc/nginx/htpasswd/shop.example;') && str_contains((string) $process->input, 'acme-challenge/ { allow all; auth_basic off;'));
+});
+
+test('redirects to the main domain are carried over, a redirect to somewhere else is not', function () {
+    $audit = app(SetupAudit::class);
+    $site = Site::factory()->on($this->server)->create(['domain' => 'static.example', 'additional_domains' => ['www.static.example'], 'is_wordpress' => false]);
+
+    $audit->spinupWpSite($site, ['additional_domains' => [['domain' => 'www.static.example', 'redirect' => ['enabled' => true, 'destination' => 'static.example']]], 'page_cache' => ['enabled' => true, 'duration' => 1, 'duration_unit' => 'd'], 'nginx' => ['xmlrpc_protected' => true]]);
+
+    expect(SetupItem::query()->where('site_id', $site->id)->blocking()->count())->toBe(0)
+        ->and(SetupItem::query()->where('site_id', $site->id)->pluck('support', 'key')->map->value->all())->toMatchArray(['domain_redirects' => 'automatic', 'page_cache' => 'automatic', 'nginx_rules' => 'automatic']);
+
+    $audit->spinupWpSite($site, ['additional_domains' => [['domain' => 'www.static.example', 'redirect' => ['enabled' => true, 'destination' => 'https://elsewhere.example']]]]);
+
+    expect(SetupItem::query()->where('site_id', $site->id)->blocking()->pluck('key')->all())->toBe(['domain_redirects']);
+});

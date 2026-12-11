@@ -1,0 +1,98 @@
+# Vito Migrator
+
+Moves servers and their sites from **SpinupWP** and **Laravel Forge** to a self-hosted
+[VitoDeploy](https://vitodeploy.com) instance, by recycling the machines they already run on: a server is emptied
+or backed up, rebuilt with a fresh Ubuntu image at Hetzner, added to Vito, and gets its sites back.
+
+> [!IMPORTANT]
+> This is an internal tool of [WRKLST](https://github.com/wrklst), published as it is. It was built for our own
+> servers, one migration at a time, and it holds API keys that can wipe machines. Read
+> [Safety](docs/safety.md) before you connect anything. There is no support and no promise of stability.
+
+## What it is
+
+A Laravel application that runs **on your own computer only**. It has no login; it answers only requests from the
+machine it runs on. It reads your inventory from the providers, records what every site is set up with, tells you
+what a migration would lose, and then walks through a plan of small steps, each of which can be looked at before it
+runs.
+
+- **Inventory**: servers and sites from SpinupWP and Forge, matched with Hetzner Cloud servers and with DNS records
+  at bunny.net and Cloudflare.
+- **Setup audit**: page cache, Nginx rules, redirects, password protection, cron, Git deployment, workers, backups,
+  PHP settings. Everything is either carried over, turned into a step for a person, or it **stops the migration**
+  until somebody decided what to do about it.
+- **Plans** with three strategies: restore in place, rotate, or rebuild a server where it stands from a local
+  backup without touching DNS. See [Strategies](docs/strategies.md).
+- **Steps** that call the provider APIs, with a typed confirmation for everything that destroys data or takes
+  sites offline. See [Steps](docs/steps.md).
+- **The same functions as commands** (`php artisan migrator:*`, JSON output), so an AI assistant can operate it.
+
+## How it is meant to be used
+
+Two things make this tool pleasant, and it was built around both.
+
+**Laravel Herd, ideally Herd Studio.** Herd serves the checkout at a local `.test` domain without any setup, which
+is the only place the web interface answers. In Herd Studio the application, its terminal and an AI assistant sit
+next to each other in one window: you look at the plan in the preview while the assistant runs the commands.
+
+**An AI assistant, in concert with you.** A migration is a clear scenario with many small steps and the occasional
+surprise: a site that uses something the tool does not carry over yet, a server that locks you out after a rebuild,
+an API that changed. The assistant reads the plan, runs what is safe, shows you what is not, and when a step stops
+it can look at the cause and extend the tool on the spot, with a test, instead of working around it. You stay the
+one who decides: nothing destructive runs without your explicit yes for that exact server or site. The rules the
+assistant follows are in [`AGENTS.md`](AGENTS.md); how that works in practice is described in
+[Working with an AI assistant](docs/ai-assistant.md).
+
+You can use it without either. Then you click through the plan and run the printed commands yourself.
+
+## Quick start
+
+```sh
+git clone https://github.com/wrklst/migrate-server-to-vito.git
+cd migrate-server-to-vito
+composer install
+cp .env.example .env && php artisan key:generate
+touch database/database.sqlite && php artisan migrate
+npm install && npm run build
+```
+
+With Herd, park or link the directory and open `http://migrate-server-to-vito.test`. Set `APP_URL` in `.env` to that
+address: the tool refuses requests for any other host. Then:
+
+1. Open **Settings** and connect the providers ([Connections](docs/connections.md)).
+2. Press **Sync** on the dashboard. This only reads.
+3. Look at **Setup**: what would be lost, per site and server.
+4. Create a **plan** and work through it ([Getting started](docs/getting-started.md)).
+
+"Try it with demo data" on the empty dashboard loads an invented inventory. Nothing is sent to any API while demo
+data is loaded.
+
+## Documentation
+
+- [Getting started](docs/getting-started.md): install, connect, sync, first plan
+- [Connections](docs/connections.md): which token is needed for what
+- [Strategies](docs/strategies.md): in place, rotate, and the offline rebuild from a local backup
+- [Steps](docs/steps.md): every step, what it does and what it refuses to do
+- [What is carried over](docs/setup.md): the setup audit and what happens to each kind of setup
+- [Commands](docs/commands.md): the `migrator:*` commands
+- [Working with an AI assistant](docs/ai-assistant.md)
+- [Safety](docs/safety.md): what can go wrong and what guards against it
+- [Limitations](docs/limitations.md)
+
+## Requirements
+
+PHP 8.3 or newer, Composer, Node.js, SQLite, and on the machine that runs it: `ssh` with a key that is authorised on
+your servers, `tar`, `gzip`, `rsync`, `openssl`. Built and used on macOS with Laravel Herd.
+
+## Development
+
+```sh
+php artisan test     # the whole suite; nothing in it talks to a real provider
+vendor/bin/pint      # code style
+```
+
+Every behaviour that protects a server or a site has a test. If you extend a step, extend its test.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

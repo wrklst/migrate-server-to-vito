@@ -1,0 +1,1023 @@
+<?php
+
+namespace App\Services;
+
+use App\Enums\Panel;
+use App\Enums\Provider;
+use App\Enums\StepStatus;
+use App\Enums\StepType;
+use App\Exceptions\StepBlocked;
+use App\Exceptions\StepNotReady;
+use App\Models\DnsRecord;
+use App\Models\MigrationStep;
+use App\Models\Server;
+use App\Models\SetupItem;
+use App\Models\Site;
+use App\Services\Clients\DnsClient;
+use App\Services\Clients\ForgeClient;
+use App\Services\Clients\HetznerClient;
+use App\Services\Clients\SpinupWpClient;
+use App\Services\Clients\VitoClient;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Sleep;
+use Illuminate\Support\Str;
+use RuntimeException;
+use Throwable;
+
+class StepRunner
+{
+    /**
+     * Run an automatic step against the provider APIs and record the outcome on the step.
+     */
+    /**
+     * @param  array<string, mixed>  $input  What was entered with the step, such as the services to install.
+     */
+    public function run(MigrationStep $step, array $input = []): MigrationStep
+    {
+        if ($step->type === StepType::AddToVito && filled($input['services'] ?? null)) {
+            $step->mergeMeta(['services' => (string) $input['services']]);
+            $step->save();
+        }
+
+        try {
+            $this->guard($step);
+
+            $output = match ($step->type) {
+                StepType::CreateSite => $this->createSite($step),
+                StepType::VerifyMove => $this->verifyMove($step),
+                StepType::AuthorizeKey => $this->prepareServer($step),
+                StepType::SwitchDns => $this->switchDns($step),
+                StepType::ConfigureSite => $this->configureSite($step),
+                StepType::EnableSsl => $this->enableSsl($step),
+                StepType::RemoveOldSite => $this->removeOldSite($step),
+                StepType::VerifyEmpty => $this->verifyEmpty($step),
+                StepType::Snapshot => $this->snapshot($step),
+                StepType::RemoveFromPanel => $this->removeFromPanel($step),
+                StepType::RebuildServer => $this->rebuildServer($step),
+                StepType::AddToVito => $this->addToVito($step),
+                StepType::WaitVitoReady => $this->waitVitoReady($step),
+                StepType::CaptureSetup => $this->captureSetup($step),
+                StepType::BackupSite => $this->backupSite($step),
+                StepType::TakeOffline => $this->takeOffline($step),
+                StepType::FinalBackup => $this->finalBackup($step),
+                StepType::RestoreSite => $this->restoreSite($step),
+                default => throw new StepBlocked('This step is done by hand. Mark it as done once you finished it.'),
+            };
+
+            $this->finish($step, $output);
+        } catch (StepNotReady $exception) {
+            $step->fill(['status' => StepStatus::Waiting, 'output' => $exception->getMessage()])->save();
+        } catch (StepBlocked $exception) {
+            $step->fill(['output' => $exception->getMessage()])->save();
+        } catch (Throwable $exception) {
+            report($exception);
+
+            $step->fill(['status' => StepStatus::Failed, 'output' => ApiError::describe($exception)])->save();
+        }
+
+        return $step;
+    }
+
+    /**
+     * Mark a step as done, either after doing it by hand or to override an automatic step.
+     */
+    public function complete(MigrationStep $step): MigrationStep
+    {
+        try {
+            $this->guard($step, callsApi: false);
+
+            if ($step->type === StepType::SwitchDns) {
+                $this->arrive($step);
+            }
+
+            $output = match (true) {
+                $step->type === StepType::BackupConfig => ConfigBackup::verify($step->targetServer),
+                $step->type->isManual() => null,
+                default => 'Marked as done by hand.',
+            };
+
+            $this->finish($step, $output);
+        } catch (StepBlocked $exception) {
+            $step->fill(['output' => $exception->getMessage()])->save();
+        }
+
+        return $step;
+    }
+
+    private function finish(MigrationStep $step, ?string $output): void
+    {
+        $step->fill(['status' => StepStatus::Done, 'output' => $output, 'completed_at' => now()])->save();
+    }
+
+    private function guard(MigrationStep $step, bool $callsApi = true): void
+    {
+        if ($callsApi && Server::query()->where('is_demo', true)->exists()) {
+            throw new StepBlocked('Demo data is loaded, so nothing is sent to the provider APIs. Remove the demo data and sync your real inventory first.');
+        }
+
+        if ($step->status->isFinished()) {
+            throw new StepBlocked('This step is already finished.');
+        }
+
+        if ($blocking = $step->blockedBy()) {
+            throw new StepBlocked("Finish \"{$blocking->type->label()}\" first.");
+        }
+
+        $this->guardSetup($step);
+    }
+
+    /**
+     * A site is not moved, and a server not wiped, while part of its setup would silently be lost.
+     */
+    private function guardSetup(MigrationStep $step, bool $recorded = false): void
+    {
+        // Where a server is rebuilt in place, its sites are gone once it is wiped. Whatever is not carried over has
+        // to be settled before the sites go offline, not when they are created again.
+        $inPlace = $step->plan->strategy->restoresFromBackup();
+        $everythingOnServer = fn () => SetupItem::query()->blocking()->where(fn ($query) => $query
+            ->where(fn ($query) => $query->whereNull('site_id')->where('server_id', $step->target_server_id))
+            ->orWhereIn('site_id', Site::query()->where('current_server_id', $step->target_server_id)->select('id')))->get();
+
+        $open = match (true) {
+            $inPlace && in_array($step->type, [StepType::TakeOffline, StepType::RemoveFromPanel, StepType::RebuildServer], true) => $everythingOnServer(),
+            default => null,
+        };
+
+        $open ??= match ($step->type) {
+            // Recording a site can settle what was open, such as which database it uses, so it is judged afterwards.
+            StepType::CaptureSetup => $recorded ? SetupItem::query()->blocking()->where('site_id', $step->site_id)->get() : collect(),
+            StepType::CreateSite => SetupItem::query()->blocking()->where('site_id', $step->site_id)->get(),
+            StepType::RemoveFromPanel, StepType::RebuildServer => SetupItem::query()->blocking()->whereNull('site_id')->where('server_id', $step->target_server_id)->get(),
+            default => collect(),
+        };
+
+        if ($open->isNotEmpty()) {
+            $labels = $open->map(fn (SetupItem $item) => ($step->site_id === null && $item->site ? "{$item->site->domain}: " : '').(SetupAudit::CATALOG[$item->key]['label'] ?? $item->key))->unique()->implode(', ');
+            $subject = $step->site?->domain ?? $step->targetServer->name;
+
+            throw new StepBlocked("Stopped: {$subject} uses setup the migration does not carry over yet: {$labels}. Open the Setup page to see the details and decide how to go on.");
+        }
+    }
+
+    private function createSite(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $target = $step->targetServer;
+        $user = $site->systemUser();
+        $password = Str::password(24, symbols: false);
+
+        if ($step->target_panel === Panel::Forge) {
+            throw new StepBlocked("Sites cannot be created on a Forge server from here. Create {$site->domain} on {$target->name} in Forge with the user {$user}, then mark this step as done.");
+        }
+
+        if ($step->target_panel === Panel::SpinupWp) {
+            $created = SpinupWpClient::make()->createSite([
+                'server_id' => $target->spinupwp_id,
+                'domain' => $site->domain,
+                'site_user' => $user,
+                'installation_method' => 'blank',
+                'php_version' => $site->php_version,
+                'public_folder' => $site->public_folder,
+                'page_cache' => ['enabled' => $site->page_cache_enabled ? 'true' : 'false'],
+                'database' => ['name' => $user, 'username' => $user, 'password' => $password],
+            ]);
+
+            $remoteId = $created['data']['id'];
+            $step->mergeMeta(['remote_id' => $remoteId, 'user' => $user, 'database' => $user, 'database_password' => $password, 'event_id' => $created['event_id']]);
+            $step->save();
+
+            foreach ($site->additional_domains ?? [] as $domain) {
+                SpinupWpClient::make()->addDomain($remoteId, $domain, $site->domain);
+            }
+
+            return "Site #{$remoteId} is being created on {$target->name} (SpinupWP event #{$created['event_id']}). Wait until SpinupWP shows it as deployed before copying data.";
+        }
+
+        if ($target->vito_id === null) {
+            throw new StepBlocked("{$target->name} is not on Vito yet. Finish recycling it first.");
+        }
+
+        $client = VitoClient::make();
+        $lines = [];
+
+        // A site that comes back from a backup and is not WordPress keeps its database name, user and password, so
+        // its own configuration still fits. Where it has no database, none is created.
+        $inPlace = $step->plan->strategy->restoresFromBackup();
+        $recorded = $inPlace ? $this->captureOf($step)?->metaValue('database') : null;
+        $wanted = match (true) {
+            $recorded !== null => ['name' => $recorded['name'], 'user' => $recorded['user'], 'password' => $recorded['password']],
+            $inPlace && ! $site->is_wordpress => null,
+            default => ['name' => $user, 'user' => $user, 'password' => $password],
+        };
+
+        if ($step->metaValue('database') === null && $wanted !== null) {
+            $client->createDatabase($target, $wanted['name'], $wanted['user'], $wanted['password']);
+            $step->mergeMeta(['user' => $user, 'database' => $wanted['name'], 'database_user' => $wanted['user'], 'database_password' => $wanted['password']]);
+            $step->save();
+        }
+
+        $lines[] = $step->metaValue('database') ? "Database {$step->metaValue('database')} with the user {$step->metaValue('database_user')} was created on {$target->name}." : 'The site has no database on its server, so none was created.';
+
+        $payload = [
+            'type' => 'php-blank',
+            'domain' => $site->domain,
+            'aliases' => $site->additional_domains ?? [],
+            'user' => $user,
+            'php_version' => VitoServices::PHP_VERSION,
+            'web_directory' => trim($site->public_folder, '/'),
+        ];
+
+        // A site that was deployed from a repository is created from that repository again, so Vito can deploy it.
+        $git = SetupItem::query()->where('site_id', $site->id)->where('key', 'git')->value('data');
+        $repository = preg_match('#[:/]([^/:]+)/([^/]+?)(?:\.git)?$#', (string) ($git['repo'] ?? ''), $found) === 1 ? "{$found[1]}/{$found[2]}" : null;
+        $sourceControl = null;
+
+        if ($repository !== null && $step->plan->vito_project_id !== null) {
+            $sourceControl = collect($client->sourceControls($step->plan->vito_project_id))->first(fn (array $candidate) => strcasecmp((string) ($candidate['name'] ?? ''), $found[1]) === 0);
+        }
+
+        if ($sourceControl !== null) {
+            $payload = [...$payload, 'type' => ($git['laravel'] ?? false) ? 'laravel' : 'php', 'source_control' => $sourceControl['id'], 'repository' => $repository, 'branch' => $git['branch'] ?? 'main', 'composer' => false];
+        }
+
+        $created = $client->createSite($target, array_filter($payload, fn (mixed $value) => $value !== null));
+
+        $step->mergeMeta(['user' => $user, 'remote_id' => $created['id'], 'path' => $created['path'] ?? null, 'git' => $sourceControl !== null]);
+        $step->save();
+
+        $lines[] = "Site #{$created['id']} was created on {$target->name}. Vito is installing it now.";
+
+        if ($sourceControl !== null) {
+            $translated = ($git['forge'] ?? false)
+                ? ForgeScripts::deployment($site, (string) ($git['deploy_script'] ?? ''))
+                : ['script' => trim("cd \$SITE_PATH\ngit pull origin \$BRANCH\n".trim((string) ($git['deploy_script'] ?? ''))), 'notes' => []];
+
+            $client->updateDeploymentScript($target, $created['id'], $translated['script']);
+
+            $lines[] = "It is connected to {$repository} ({$payload['branch']}) through the source control \"{$sourceControl['name']}\", with the deploy script of ".$step->source_panel->label().'.';
+            $lines = [...$lines, ...array_map(fn (string $note) => "! {$note}", $translated['notes'])];
+
+            if ($git['push_enabled'] ?? false) {
+                $lines[] = '! Push-to-deploy was on in SpinupWP. Switch on auto deployment for the site in Vito; that setting has no API.';
+            }
+        } elseif ($repository !== null) {
+            $lines[] = "! {$repository} could not be connected: the Vito project has no source control named \"{$found[1]}\". The site is created without Git; connect it in Vito afterwards.";
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Carry over what SpinupWP gave the site and Vito does not have, see VitoSiteSetup.
+     */
+    private function configureSite(MigrationStep $step): string
+    {
+        $created = $step->sibling(StepType::CreateSite);
+        $remoteId = $created?->metaValue('remote_id') ?? throw new StepBlocked('The site was not created in Vito from here, so its vhost cannot be taken over.');
+
+        VitoClient::make()->disableVhostGeneration($step->targetServer, $remoteId);
+        $inPlace = $step->plan->strategy->restoresFromBackup();
+        $probe = $inPlace
+            ? ($this->captureOf($step)?->metaValue('probe') ?? throw new StepBlocked("The settings {$step->site->domain} ran with were not recorded before its server was rebuilt."))
+            : null;
+
+        $lines = app(VitoSiteSetup::class)->configure($step->site, $step->sourceServer, $step->targetServer, $created->metaValue('path'), $probe, $inPlace);
+
+        $step->mergeMeta(['configured' => true]);
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Check a site that was moved with "Move Site" in SpinupWP: it has to be deployed on the target server,
+     * answer there over HTTPS, and have the settings of the original.
+     */
+    private function verifyMove(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $target = $step->targetServer;
+        $copies = collect(SpinupWpClient::make()->sites())->where('domain', $site->domain);
+        $moved = $copies->firstWhere('server_id', $target->spinupwp_id);
+
+        if ($moved === null) {
+            throw new StepBlocked("SpinupWP has no site {$site->domain} on {$target->name} yet. Start \"Move Site\" there first.");
+        }
+
+        if ($moved['status'] !== 'deployed') {
+            throw new StepNotReady("SpinupWP is still moving the site (status: {$moved['status']}). Check again in a minute.");
+        }
+
+        $response = Http::withOptions(['curl' => [CURLOPT_RESOLVE => ["{$site->domain}:443:{$target->ip_address}"]]])
+            ->timeout(30)->get("https://{$site->domain}/");
+
+        if ($response->serverError()) {
+            throw new RuntimeException("{$site->domain} answers with HTTP {$response->status()} on {$target->name}.");
+        }
+
+        $lines = ["Deployed on {$target->name} as site #{$moved['id']}; answers there with HTTP {$response->status()} and a valid certificate."];
+
+        if ($original = $copies->firstWhere('id', $site->spinupwp_id)) {
+            $compare = fn (array $data) => [
+                'PHP version' => $data['php_version'] ?? null,
+                'page cache' => ($data['page_cache']['enabled'] ?? false) ? ($data['page_cache']['duration'] ?? '').($data['page_cache']['duration_unit'] ?? '') : 'off',
+                'Nginx rules' => json_encode($data['nginx'] ?? null),
+                'cron' => json_encode($data['cron'] ?? null),
+                'backup storage' => $data['backups']['storage_provider']['bucket'] ?? null,
+                'backup schedule' => filled($data['backups']['next_run_time'] ?? null) ? 'active' : 'not scheduled',
+                'basic auth' => json_encode($data['basic_auth']['enabled'] ?? false),
+            ];
+
+            foreach (array_diff_assoc($compare($original), $compare($moved)) as $setting => $value) {
+                $lines[] = "! {$setting} differs: was {$value}, is {$compare($moved)[$setting]}. Correct it in SpinupWP.";
+            }
+        }
+
+        $step->mergeMeta(['remote_id' => $moved['id']]);
+
+        return implode("\n", [...$lines, 'Server-wide PHP, MySQL and Redis settings are not moved by SpinupWP; compare them with the configuration backup.']);
+    }
+
+    /**
+     * Give Vito and this machine root access to a freshly rebuilt server and restore its timezone and name.
+     *
+     * A rebuilt Hetzner server only accepts the keys it was created with. Where that locks us out, the server
+     * is booted into the rescue system once to write the keys to its disk.
+     */
+    private function prepareServer(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $vitoKey = VitoClient::make()->publicKey() ?? throw new StepBlocked('Save the public SSH key of Vito in the settings first.');
+        $ownKey = collect(['id_ed25519.pub', 'id_rsa.pub'])->map(fn (string $file) => ($_SERVER['HOME'] ?? getenv('HOME'))."/.ssh/{$file}")->first(fn (string $path) => is_file($path))
+            ?? throw new StepBlocked('This machine has no public SSH key in ~/.ssh.');
+        $keys = trim($vitoKey)."\n".trim(file_get_contents($ownKey));
+        $ssh = fn (string $command, array $options = []) => Process::timeout(60)->run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new', ...$options, "root@{$server->ip_address}", $command]);
+
+        if (! $step->metaValue('known_host_cleared')) {
+            Process::run(['ssh-keygen', '-R', $server->ip_address]);
+            $step->mergeMeta(['known_host_cleared' => true]);
+            $step->save();
+        }
+
+        $inRescue = $step->metaValue('rescue') === 'booting';
+        $probe = $ssh('hostname', $inRescue ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null'] : []);
+
+        if ($inRescue) {
+            if ($probe->failed() || trim($probe->output()) !== 'rescue') {
+                throw new StepNotReady('The rescue system is still booting. Check again in a minute.');
+            }
+
+            $ssh(
+                'D=$(lsblk -lnpo NAME,FSTYPE | awk \'$2=="ext4"{print $1}\' | head -1); mkdir -p /mnt/r && mount $D /mnt/r && mkdir -p /mnt/r/root/.ssh && chmod 700 /mnt/r/root/.ssh'
+                .' && printf \'%s\n\' '.escapeshellarg($keys).' >> /mnt/r/root/.ssh/authorized_keys && chmod 600 /mnt/r/root/.ssh/authorized_keys && umount /mnt/r',
+                ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null'],
+            )->throw();
+
+            HetznerClient::make()->action($server, 'reset');
+            Process::run(['ssh-keygen', '-R', $server->ip_address]);
+            $step->mergeMeta(['rescue' => 'done']);
+            $step->save();
+
+            throw new StepNotReady('The keys were written through the rescue system; the server is rebooting. Check again in a minute.');
+        }
+
+        if ($probe->failed()) {
+            if ($step->metaValue('rescue') === 'done') {
+                throw new StepNotReady('The server is still rebooting. Check again in a minute.');
+            }
+
+            $client = HetznerClient::make();
+            $keyId = $client->sshKeyId($server, file_get_contents($ownKey), 'vito-migrator');
+            $client->action($server, 'enable_rescue', ['type' => 'linux64', 'ssh_keys' => [$keyId]]);
+            $client->action($server, 'reset');
+            $step->mergeMeta(['rescue' => 'booting']);
+            $step->save();
+
+            throw new StepNotReady('This machine has no access to the rebuilt server, so it is booting into the Hetzner rescue system to add the keys. Check again in a minute.');
+        }
+
+        $timezone = SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->where('key', 'timezone')->value('data')['timezone'] ?? null;
+        $timezone = preg_match('#^[A-Za-z_+\-/0-9]+$#', (string) $timezone) === 1 ? $timezone : null;
+        $hostname = Str::slug($server->name);
+
+        // The key of the old panel that Hetzner put back during the rebuild has no business on the server any more.
+        $ssh(
+            'mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && sed -i -E "/ (spinupwp|worker@forge.laravel.com)$/d" ~/.ssh/authorized_keys'
+            .' && while IFS= read -r key; do grep -qxF "$key" ~/.ssh/authorized_keys || echo "$key" >> ~/.ssh/authorized_keys; done <<< '.escapeshellarg($keys)
+            .' && chmod 600 ~/.ssh/authorized_keys'
+            .($timezone ? " && timedatectl set-timezone {$timezone}" : '')
+            ." && hostnamectl set-hostname {$hostname}",
+        )->throw();
+
+        return "Vito and this machine can log in as root. Hostname {$hostname}".($timezone ? ", timezone {$timezone}" : '').'.';
+    }
+
+    private function switchDns(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $source = $step->sourceServer;
+        $target = $step->targetServer;
+        $lines = [];
+        $handled = [];
+
+        $records = collect(Dns::clients())->flatMap(fn (DnsClient $client, string $provider) => array_map(
+            fn (array $record) => [...$record, 'provider' => $provider, 'client' => $client],
+            $client->records(),
+        ));
+
+        foreach ($records as $record) {
+            if (! in_array($record['fqdn'], $site->hostnames(), true)) {
+                continue;
+            }
+
+            $handled[$record['fqdn']] = true;
+            $label = "{$record['type']} {$record['fqdn']}";
+
+            $value = match (true) {
+                $record['type'] === 'A' && $record['value'] === $source->ip_address => $target->ip_address,
+                $record['type'] === 'AAAA' && $source->ownsIpv6($record['value']) => $target->ipv6Address(),
+                default => $record['value'],
+            };
+
+            if ($value === null) {
+                $lines[] = "! {$label} still points at {$record['value']} because the IPv6 address of {$target->name} is unknown. Change it by hand.";
+            } elseif ($value !== $record['value']) {
+                $record['client']->updateRecordValue($record, $value);
+                DnsRecord::query()->where('provider', $record['provider'])->where('account', $record['account'])->where('zone_id', $record['zone_id'])->where('record_id', $record['record_id'])->update(['value' => $value]);
+                $lines[] = "{$label}: {$record['value']} → {$value}";
+            } else {
+                $lines[] = "{$label} left at {$record['value']}";
+            }
+        }
+
+        foreach (array_diff($site->hostnames(), array_keys($handled)) as $hostname) {
+            $lines[] = "! {$hostname} has no A, AAAA or CNAME record at a connected DNS provider. If its DNS is hosted elsewhere, point it at {$target->ip_address} by hand.";
+        }
+
+        $this->arrive($step);
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Record that the site is now served by the target server of the move.
+     */
+    private function arrive(MigrationStep $step): void
+    {
+        $site = $step->site;
+        $created = $step->sibling(StepType::CreateSite) ?? $step->sibling(StepType::VerifyMove);
+
+        $step->sibling(StepType::RemoveOldSite)?->fill(['meta' => [
+            'old_remote_id' => $site->getAttribute($step->source_panel->idColumn()),
+        ]])->save();
+
+        $site->fill([
+            'current_server_id' => $step->target_server_id,
+            'spinupwp_id' => $step->target_panel === Panel::SpinupWp ? $created?->metaValue('remote_id') : null,
+            'forge_id' => null,
+            'vito_id' => $step->target_panel === Panel::Vito ? $created?->metaValue('remote_id') : null,
+        ])->save();
+    }
+
+    private function enableSsl(MigrationStep $step): string
+    {
+        $created = $step->sibling(StepType::CreateSite);
+        $remoteId = $created?->metaValue('remote_id');
+
+        if ($remoteId === null) {
+            throw new StepBlocked('The ID of the new site is unknown because it was not created from here. Enable HTTPS in the panel and mark this step as done.');
+        }
+
+        // Sites set up by the migrator have their certificate already; what is left starts only now that DNS points here.
+        if ($step->sibling(StepType::ConfigureSite)?->metaValue('configured')) {
+            return implode("\n", app(VitoSiteSetup::class)->finish($step->site, $step->targetServer, $created->metaValue('path'), $step->plan->strategy->restoresFromBackup()));
+        }
+
+        if ($step->target_panel === Panel::Vito) {
+            $client = VitoClient::make();
+            $jobs = SetupItem::query()->where('site_id', $step->site_id)->where('key', 'cron')->value('data')['jobs'] ?? [];
+            $path = TransferScript::sitePath(Panel::Vito, $step->site, $created->metaValue('path'));
+
+            // Cron jobs start only now, so nothing ran twice while the old copy was still live.
+            foreach ($jobs as $job) {
+                $client->createCronJob($step->targetServer, $created->metaValue('user', $step->site->systemUser()), str_replace('{path}', $path, $job['command']), $job['expression']);
+            }
+
+            if ($step->site->https_enabled) {
+                $client->enableSsl($step->targetServer, $remoteId);
+            }
+
+            // Queue workers and daemons start only now as well, for the same reason.
+            $processes = $step->metaValue('workers_created') ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'workers')->value('data')['processes'] ?? []);
+
+            foreach ($processes as $index => $process) {
+                $client->createWorker($step->targetServer, $remoteId, [
+                    'name' => Str::limit(Str::slug($step->site->domain.' '.Str::afterLast(Str::before($process['command'].' ', ' --'), ' ').' '.($index + 1)), 60, ''),
+                    'command' => ForgeScripts::worker($step->site, $process['command'], $process['directory'] ?? null, $path),
+                    'user' => $created->metaValue('user', $step->site->systemUser()),
+                    'numprocs' => (int) ($process['processes'] ?? 1),
+                ]);
+            }
+
+            if ($processes !== []) {
+                $step->mergeMeta(['workers_created' => true]);
+            }
+
+            return ($step->site->https_enabled ? 'HTTPS was enabled in Vito.' : 'The site has no HTTPS, as before.')
+                .($jobs ? ' '.count($jobs).' scheduled '.Str::plural('command', count($jobs)).' created as cron jobs.' : '')
+                .($processes ? ' '.count($processes).' background '.Str::plural('process', count($processes)).' created as workers.' : '');
+        }
+
+        if ($step->target_panel === Panel::Forge) {
+            throw new StepBlocked('Request the certificate for the site in Forge, then mark this step as done.');
+        }
+
+        if ($step->target_panel === Panel::SpinupWp) {
+            $eventId = SpinupWpClient::make()->enableHttps($remoteId);
+
+            return "SpinupWP is requesting a Let's Encrypt certificate (event #{$eventId}).";
+        }
+
+        throw new StepBlocked('Enable HTTPS in the panel and mark this step as done.');
+    }
+
+    private function removeOldSite(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $source = $step->sourceServer;
+        $remoteId = $step->metaValue('old_remote_id');
+
+        if ($site->current_server_id === $source->id) {
+            throw new StepBlocked("{$site->domain} is still served by {$source->name}.");
+        }
+
+        if ($remoteId === null) {
+            throw new StepBlocked("The ID of the old copy on {$source->name} is unknown. Delete it in the panel and mark this step as done.");
+        }
+
+        if ($step->source_panel === Panel::Forge) {
+            throw new StepBlocked("Delete the old copy on {$source->name} in Forge, then mark this step as done.");
+        }
+
+        if ($step->source_panel === Panel::SpinupWp) {
+            $eventId = SpinupWpClient::make()->deleteSite($remoteId);
+
+            return "SpinupWP is deleting the old copy on {$source->name} (event #{$eventId}). Backups and DNS records are kept.";
+        }
+
+        VitoClient::make()->deleteSite($source, $remoteId);
+
+        return "The old copy on {$source->name} was deleted in Vito.";
+    }
+
+    private function verifyEmpty(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+
+        foreach (array_keys(Dns::clients()) as $provider) {
+            (new InventorySync)->syncDns(Provider::from($provider));
+        }
+
+        return implode("\n", ['No site and no DNS record points at the server.', ...$this->assertUnused($server)]);
+    }
+
+    /**
+     * Make sure a server serves nothing any more, and return notes about what could not be checked.
+     *
+     * @return list<string>
+     */
+    private function assertUnused(Server $server): array
+    {
+        $sites = Site::query()->where('current_server_id', $server->id)->pluck('domain');
+
+        if ($sites->isNotEmpty()) {
+            throw new StepBlocked("{$server->name} still serves: ".$sites->implode(', ').'. Move these sites first.');
+        }
+
+        $records = DnsRecord::query()
+            ->whereIn('type', ['A', 'AAAA'])
+            ->get()
+            ->filter(fn (DnsRecord $record) => $record->value === $server->ip_address || $server->ownsIpv6($record->value))
+            ->filter(fn (DnsRecord $record) => Dns::isAuthoritative($record->provider, $record->zone_domain));
+
+        if ($records->isNotEmpty()) {
+            throw new StepBlocked("These DNS records still point at {$server->name}: ".$records->map(fn (DnsRecord $record) => "{$record->type} {$record->fqdn}")->implode(', ').'.');
+        }
+
+        $known = DnsRecord::query()->pluck('fqdn')->flip();
+
+        return Site::query()
+            ->where('origin_server_id', $server->id)
+            ->orWhereIn('id', MigrationStep::query()->where('source_server_id', $server->id)->select('site_id'))
+            ->get()
+            ->flatMap(fn (Site $site) => $site->hostnames())
+            ->unique()
+            ->reject(fn (string $hostname) => $known->has($hostname))
+            ->map(fn (string $hostname) => "! {$hostname} is not in a zone of a connected DNS provider, so its DNS could not be checked.")
+            ->values()
+            ->all();
+    }
+
+    /**
+     * A server may only be wiped when nothing is lost with it: either nothing points at it any more, or, where it
+     * is rebuilt in place, every site on it is offline and saved on this machine.
+     */
+    private function assertDispensable(MigrationStep $step, Server $server): void
+    {
+        if (! $step->plan->strategy->restoresFromBackup()) {
+            $this->assertUnused($server);
+
+            return;
+        }
+
+        $offlineSince = $step->sibling(StepType::TakeOffline)?->completed_at
+            ?? throw new StepBlocked("The sites of {$server->name} were not taken offline from here, so their backups cannot be trusted to be the last state.");
+
+        $missing = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
+            ->reject(fn (Site $site) => SiteBackup::isFinal($site, $server, $offlineSince))
+            ->pluck('domain');
+
+        if ($missing->isNotEmpty()) {
+            throw new StepBlocked("{$server->name} is not wiped: there is no complete backup taken after the sites went offline for ".$missing->implode(', ').'.');
+        }
+
+        $unrecorded = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)
+            ->where('source_server_id', $server->id)->get()
+            ->filter(fn (MigrationStep $capture) => $capture->status !== StepStatus::Done || ($capture->site->is_wordpress && $capture->metaValue('probe') === null))
+            ->map(fn (MigrationStep $capture) => $capture->site->domain);
+
+        if ($unrecorded->isNotEmpty()) {
+            throw new StepBlocked("{$server->name} is not wiped: the settings of ".$unrecorded->implode(', ').' were not recorded.');
+        }
+    }
+
+    /**
+     * The step that recorded the settings of a site, where the plan has one.
+     */
+    private function captureOf(MigrationStep $step, ?Site $site = null): ?MigrationStep
+    {
+        return MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->where('site_id', $site->id ?? $step->site_id)->first();
+    }
+
+    /**
+     * Write down everything about a running site that cannot be looked up once its server is wiped: the PHP
+     * settings and extensions it runs with, its cron entries, and its settings in SpinupWP as the API reports them.
+     */
+    private function captureSetup(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $server = $step->sourceServer;
+
+        $panel = $site->spinupwp_id ? SpinupWpClient::make()->site($site->spinupwp_id) : throw new StepBlocked("{$site->domain} is not known to SpinupWP any more.");
+
+        // SpinupWP only tells that a site which is not WordPress has a database. Which one is found in its configuration.
+        $database = null;
+
+        if (! $site->is_wordpress && ($panel['database']['id'] ?? null) !== null) {
+            $database = app(DatabaseDiscovery::class)->find($site, $server);
+            $site->fill(['database_name' => $database['name'] ?? null])->save();
+            $step->mergeMeta(['database' => $database]);
+            $step->save();
+        }
+
+        // What the plan and the setup page work with has to be the state of today, not of the last sync.
+        app(SetupAudit::class)->spinupWpSite($site, $panel);
+        $this->guardSetup($step, recorded: true);
+
+        $probe = $site->is_wordpress
+            ? app(VitoSiteSetup::class)->probe($site, $server)
+            : rescue(fn () => app(VitoSiteSetup::class)->probe($site, $server), null, report: false);
+
+        $items = SetupItem::query()->where('site_id', $site->id)->get();
+        $directory = SiteBackup::directory($site, $server);
+
+        File::ensureDirectoryExists($directory);
+        File::put("{$directory}/setup.json", json_encode([
+            'recorded_at' => now()->toIso8601String(),
+            'site' => $site->only(['domain', 'additional_domains', 'site_user', 'php_version', 'public_folder', 'is_wordpress', 'https_enabled', 'page_cache_enabled']),
+            'spinupwp' => $panel,
+            'setup' => $items->map(fn (SetupItem $item) => $item->only(['key', 'support', 'detail', 'data']))->all(),
+            'running' => $probe,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        $step->mergeMeta(['probe' => $probe]);
+
+        $lines = [];
+
+        if ($database) {
+            $lines[] = "Database {$database['name']} (user {$database['user']}, {$database['tables']} tables), found in {$database['file']}. It is created again on Vito with the same name, user and password, so the configuration of the application stays as it is.";
+        }
+
+        $lines = [...$lines, 'Settings in SpinupWP recorded: '.($items->map(fn (SetupItem $item) => SetupAudit::CATALOG[$item->key]['label'] ?? $item->key)->implode(', ') ?: 'nothing beyond the defaults').'.',
+        ];
+
+        if ($probe) {
+            $lines[] = 'PHP as it runs: '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes, ".count($probe['modules']).' extensions.';
+            $lines[] = $probe['crontab'] === '' ? 'The site user has no cron entries.' : 'Cron entries of the site user: '.(substr_count($probe['crontab'], "\n") + 1).'.';
+        } else {
+            $lines[] = '! The PHP settings in effect could not be read from the running site. Compare them with the configuration backup after the move.';
+        }
+
+        return implode("\n", [...$lines, "Kept on this machine in {$directory}/setup.json."]);
+    }
+
+    /**
+     * Save the site to this machine while it keeps running. This shows that the backup works and how long it takes;
+     * the copy the site is restored from is taken again once the site is offline.
+     */
+    private function backupSite(MigrationStep $step): string
+    {
+        $manifest = app(SiteBackup::class)->take($step->site, $step->sourceServer, final: false, database: $this->captureOf($step)?->metaValue('database'));
+
+        return $this->describeBackup($manifest)."\nThe sites will be offline at least this long for the last backup, plus the rebuild and the restore.";
+    }
+
+    /**
+     * From here on the sites of the server are offline until they are restored on the rebuilt server.
+     */
+    private function takeOffline(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+
+        $open = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('source_server_id', $server->id)
+            ->whereIn('type', [StepType::CaptureSetup, StepType::BackupSite])->whereNot('status', StepStatus::Done)->with('site')->get();
+
+        if ($open->isNotEmpty()) {
+            throw new StepBlocked('Record the settings and rehearse the backup of every site first. Open: '.$open->map(fn (MigrationStep $open) => $open->site->domain)->unique()->implode(', ').'.');
+        }
+
+        $backup = app(SiteBackup::class);
+
+        return Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
+            ->map(fn (Site $site) => $backup->takeOffline($site, $server))
+            ->implode("\n");
+    }
+
+    /**
+     * Save every site of the server again now that it is offline, one site per run.
+     */
+    private function finalBackup(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+        $offlineSince = $step->sibling(StepType::TakeOffline)->completed_at;
+        $sites = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get();
+        $open = $sites->reject(fn (Site $site) => SiteBackup::isFinal($site, $server, $offlineSince))->values();
+
+        if ($open->isNotEmpty()) {
+            $manifest = app(SiteBackup::class)->take($open[0], $server, final: true, database: $this->captureOf($step, $open[0])?->metaValue('database'));
+
+            if ($open->count() > 1) {
+                throw new StepNotReady($this->describeBackup($manifest)."\n".($sites->count() - $open->count() + 1)." of {$sites->count()} sites are saved. Run the step again for the next one.");
+            }
+        }
+
+        return $sites->map(fn (Site $site) => $this->describeBackup(SiteBackup::manifest($site, $server)))->implode("\n")
+            ."\nEvery site is saved in its last state. The server can be rebuilt.";
+    }
+
+    /**
+     * @param  array<string, mixed>  $manifest
+     */
+    private function describeBackup(array $manifest): string
+    {
+        return sprintf(
+            '%s: %s files (%s, archive %s)%s, saved in %s.',
+            $manifest['domain'],
+            number_format($manifest['files']['count']),
+            bytes($manifest['files']['bytes']),
+            bytes($manifest['files']['archive_bytes']),
+            $manifest['database']['saved'] ? ", database with {$manifest['database']['tables']} tables (".bytes($manifest['database']['archive_bytes']).')' : ', no database',
+            $manifest['seconds'] < 120 ? "{$manifest['seconds']} seconds" : round($manifest['seconds'] / 60).' minutes',
+        );
+    }
+
+    /**
+     * Bring the site back from this machine onto its rebuilt server.
+     */
+    private function restoreSite(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $created = $step->sibling(StepType::CreateSite);
+        $path = TransferScript::sitePath(Panel::Vito, $site, $created->metaValue('path'));
+        $user = $created->metaValue('user', $site->systemUser());
+
+        // Vito creates the user, the directory and, for a site from a repository, the clone in the background.
+        $status = strtolower((string) (collect(VitoClient::make()->sites($step->targetServer))->firstWhere('id', $created->metaValue('remote_id'))['status'] ?? ''));
+
+        if (str_contains($status, 'fail')) {
+            throw new RuntimeException("Vito could not install the site ({$status}). Look at the logs of the site in Vito, repair or delete it there, and run \"Create site\" again if it had to be deleted.");
+        }
+
+        if ($status !== 'ready') {
+            throw new StepNotReady('Vito is still installing the site'.($status ? " (status: {$status})" : '').'. Check again in a minute.');
+        }
+
+        $database = $created->metaValue('database', $user);
+
+        $restored = app(SiteBackup::class)->restore(
+            $site, $step->sourceServer, $step->targetServer, $path, $user,
+            $database, $created->metaValue('database_user', $database), (string) $created->metaValue('database_password'),
+            keepGitConfig: (bool) $created->metaValue('git'),
+        );
+
+        // The site lives in Vito from here on; SpinupWP no longer knows it.
+        $site->fill(['spinupwp_id' => null, 'vito_id' => $created->metaValue('remote_id')])->save();
+
+        return "Restored {$restored['files']} files and {$restored['tables']} database tables to {$path}; the database credentials of the new server are in the configuration of the site.";
+    }
+
+    private function snapshot(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $client = HetznerClient::make();
+        $imageId = $step->metaValue('image_id');
+
+        if ($imageId === null) {
+            $imageId = $client->snapshot($server, "{$server->name} before Vito rebuild")['image']['id'] ?? null;
+            $step->mergeMeta(['image_id' => $imageId]);
+            $step->save();
+        }
+
+        if ($client->imageStatus($server, $imageId) !== 'available') {
+            throw new StepNotReady("Hetzner is creating snapshot #{$imageId}. Check again in a minute.");
+        }
+
+        return "Snapshot #{$imageId} is finished. Delete it at Hetzner once the migration is through.";
+    }
+
+    private function removeFromPanel(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+        $this->assertDispensable($step, $server);
+        ConfigBackup::verify($server);
+
+        if ($step->source_panel === Panel::Forge) {
+            if ($server->forge_id === null) {
+                return 'The server is not known to Forge any more.';
+            }
+
+            ForgeClient::make()->archiveServer($server->forge_organization, $server->forge_id);
+            $server->fill(['forge_id' => null, 'panel' => Panel::Wiped])->save();
+
+            return 'Forge is archiving the server. It is not deleted there, so the machine at Hetzner is kept.';
+        }
+
+        if ($server->spinupwp_id === null) {
+            return 'The server is not known to SpinupWP any more.';
+        }
+
+        try {
+            $eventId = SpinupWpClient::make()->deleteServer($server->spinupwp_id);
+        } catch (RequestException $exception) {
+            if ($exception->response->status() !== 404) {
+                throw $exception;
+            }
+
+            $server->fill(['spinupwp_id' => null, 'panel' => Panel::Wiped])->save();
+
+            return 'The server was already removed from SpinupWP.';
+        }
+        $server->fill(['spinupwp_id' => null, 'panel' => Panel::Wiped])->save();
+
+        return "SpinupWP is removing the server (event #{$eventId}). The machine at Hetzner is kept.";
+    }
+
+    private function rebuildServer(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $this->assertDispensable($step, $server);
+        ConfigBackup::verify($server);
+
+        $client = HetznerClient::make();
+        $protected = (bool) ($client->server($server)['protection']['rebuild'] ?? false);
+
+        // The typed confirmation of this step is the decision to wipe the server, so its protection is lifted
+        // for the rebuild and put back right after.
+        if ($protected) {
+            $client->action($server, 'change_protection', ['delete' => false, 'rebuild' => false]);
+            Sleep::for(5)->seconds();
+        }
+
+        $response = $client->rebuild($server);
+
+        // A server never stays unprotected after this step, whether it was protected before or not.
+        Sleep::for(5)->seconds();
+        $client->action($server, 'change_protection', ['delete' => true, 'rebuild' => true]);
+
+        rescue(fn () => $client->rename($server, Str::slug($server->name)));
+
+        $server->fill(['panel' => Panel::Wiped, 'spinupwp_id' => null, 'forge_id' => null, 'ssh_port' => 22, 'ubuntu_version' => Str::after($client->image(), 'ubuntu-'), 'disk_used' => null])->save();
+
+        $password = $response['root_password'] ?? null;
+        $step->mergeMeta(['root_password' => $password]);
+
+        return "Hetzner is rebuilding the server with {$client->image()}. It keeps the IP {$server->ip_address}."
+            .' Delete and rebuild protection are switched on at Hetzner.';
+    }
+
+    /**
+     * Switch on what Vito's Security page offers, right after the installation: SSH with keys only and no root
+     * login. The same drop-in files are written that Vito writes, so its Security page shows them as enabled.
+     * Vito has no API for this page. ufw and fail2ban are installed with the server.
+     */
+    private function harden(Server $server): string
+    {
+        $user = TransferScript::loginUser(Panel::Vito);
+        $script = <<<'BASH'
+        set -e
+        sudo mkdir -p /etc/ssh/sshd_config.d
+        printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n' | sudo tee /etc/ssh/sshd_config.d/00-vito-hardening.conf > /dev/null
+        printf 'PermitRootLogin no\n' | sudo tee /etc/ssh/sshd_config.d/00-vito-root-login.conf > /dev/null
+        sudo sshd -t && sudo systemctl reload ssh
+        echo "password=$(sudo sshd -T | awk '/^passwordauthentication /{print $2}') root=$(sudo sshd -T | awk '/^permitrootlogin /{print $2}') fail2ban=$(systemctl is-active fail2ban) ufw=$(systemctl is-active ufw)"
+        BASH;
+
+        // Vito needs a moment to put the key in place.
+        $result = retry(6, fn () => Process::timeout(60)->run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new', "{$user}@{$server->ip_address}", $script])->throw(), 10000);
+        $state = trim($result->output());
+
+        if ($state !== 'password=no root=no fail2ban=active ufw=active') {
+            throw new RuntimeException("The server is not fully hardened: {$state}.");
+        }
+
+        return 'Security: SSH accepts keys only, root login is off, ufw and fail2ban are active. Switch on automatic updates on the Security page of the server in Vito; that setting has no API.';
+    }
+
+    private function hetznerServer(MigrationStep $step): Server
+    {
+        $server = $step->targetServer;
+
+        if ($server->hetzner_id === null) {
+            throw new StepBlocked("{$server->name} was not found in a connected Hetzner project. Do this step in the Hetzner console and mark it as done.");
+        }
+
+        return $server;
+    }
+
+    private function addToVito(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+        $projectId = $step->plan->vito_project_id;
+
+        if ($projectId === null) {
+            throw new StepBlocked('No Vito project was chosen for this plan. Add the server in Vito by hand and mark this step as done, or create the plan again with a project.');
+        }
+
+        $client = VitoClient::make();
+
+        $services = VitoServices::fromText((string) $step->metaValue('services', VitoServices::toText(VitoServices::for($server))));
+
+        if ($services === []) {
+            throw new StepBlocked('List at least one service to install, one per line as type:name:version.');
+        }
+
+        $created = $client->createServer($projectId, [
+            'provider' => 'custom',
+            'name' => $server->name,
+            'os' => 'ubuntu_'.Str::before((string) $server->ubuntu_version, '.'),
+            'ip' => $server->ip_address,
+            'port' => $server->ssh_port,
+            'services' => $services,
+        ]);
+
+        $server->fill(['vito_id' => $created['id'], 'vito_project_id' => $projectId, 'vito_status' => $created['status'] ?? 'installing', 'panel' => Panel::Vito])->save();
+
+        return "Vito server #{$created['id']} was created and is being installed.";
+    }
+
+    private function waitVitoReady(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+
+        if ($server->vito_id === null) {
+            throw new StepBlocked('The server was not added to Vito from here. Mark this step as done once Vito shows it as ready.');
+        }
+
+        $data = VitoClient::make()->server($server);
+        $server->fill(['vito_status' => $data['status'] ?? null])->save();
+
+        if ($server->vito_status === 'installation_failed') {
+            throw new RuntimeException('Vito reports that the installation failed. Check the server logs in Vito.');
+        }
+
+        if ($server->vito_status !== 'ready') {
+            throw new StepNotReady(sprintf('Vito is still installing: %d%% %s. Check again in a few minutes.', $data['progress'] ?? 0, $data['progress_step'] ?? ''));
+        }
+
+        // Vito replaces the keys of root during the installation. From here on this machine logs in as the Vito user.
+        $key = collect(['id_ed25519.pub', 'id_rsa.pub'])->map(fn (string $file) => ($_SERVER['HOME'] ?? getenv('HOME'))."/.ssh/{$file}")->first(fn (string $path) => is_file($path));
+        $deployed = $key !== null && rescue(function () use ($server, $key) {
+            VitoClient::make()->deployKey($server, 'vito-migrator '.gethostname(), file_get_contents($key), TransferScript::loginUser(Panel::Vito));
+
+            return true;
+        }, false);
+
+        if (! $deployed) {
+            throw new RuntimeException('The server is ready in Vito, but the SSH key of this machine could not be deployed for the Vito user. Deploy it in Vito and run this step again; the SSH hardening needs it.');
+        }
+
+        return "The server is ready in Vito.\n".$this->harden($server);
+    }
+}

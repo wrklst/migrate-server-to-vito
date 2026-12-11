@@ -1,0 +1,578 @@
+<?php
+
+namespace App\Services;
+
+use App\Enums\Panel;
+use App\Enums\Provider;
+use App\Exceptions\StepBlocked;
+use App\Models\DnsRecord;
+use App\Models\Server;
+use App\Models\SetupItem;
+use App\Models\Site;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Sleep;
+use Illuminate\Support\Str;
+use RuntimeException;
+
+/**
+ * Gives a site that comes from SpinupWP on a Vito server what SpinupWP gave it and Vito does not: the Nginx page
+ * cache with its exclusions, the hardening rules, password protection, redirects from its additional domains,
+ * Brotli and gzip compression, the PHP settings and extensions it ran with, a certificate, and its cron entries.
+ * SpinupWP serves every site with the same kind of vhost, WordPress or not, and so does this.
+ *
+ * Vito would overwrite such a vhost, so its vhost generation has to be switched off for the site first.
+ * Everything is written again on every run, so the step can be repeated.
+ */
+class VitoSiteSetup
+{
+    /** Where the certificates that sites bring along from SpinupWP wait on the server for their replacement. */
+    private const string CARRIED_OVER = '/etc/ssl/vito-migrator';
+
+    /** The PHP settings that are read from the running site and set again on the new server. */
+    private const array INI = [
+        'memory_limit', 'max_execution_time', 'max_input_time', 'max_input_vars', 'upload_max_filesize', 'post_max_size',
+        'opcache.memory_consumption', 'opcache.max_accelerated_files', 'opcache.interned_strings_buffer',
+        'opcache.validate_timestamps', 'opcache.revalidate_freq',
+    ];
+
+    /**
+     * @param  array{ini: array<string, string>, pm: string, children: int, modules: list<string>, crontab: string}|null  $probe  What was
+     *                                                                                                                            recorded while the site ran on SpinupWP; read from the source server when missing.
+     * @param  bool  $inPlace  The server was rebuilt where it stood: DNS points at it already and there is no other copy of the site.
+     * @return list<string> What was done, one line each.
+     */
+    public function configure(Site $site, Server $source, Server $target, ?string $path = null, ?array $probe = null, bool $inPlace = false): array
+    {
+        $user = $site->systemUser();
+        $path = TransferScript::sitePath(Panel::Vito, $site, $path);
+        $probe ??= $this->probe($site, $source);
+        $cache = SetupItem::query()->where('site_id', $site->id)->where('key', 'page_cache')->value('data');
+        $rules = SetupItem::query()->where('site_id', $site->id)->where('key', 'nginx_rules')->value('data') ?? [];
+        $php = VitoServices::PHP_VERSION;
+        $protected = SetupItem::query()->where('site_id', $site->id)->where('key', 'basic_auth')->exists();
+
+        // Without its password file a protected site would be public, so it is not set up at all.
+        $passwords = $protected
+            ? (ConfigBackup::htpasswd($source, $site) ?? throw new StepBlocked("{$site->domain} is password protected, and its password file is not in the configuration backup of {$source->name}. Take that backup (again) with the step \"Back up the server configuration\" of {$source->name}; it needs sudo there."))
+            : null;
+
+        $this->root($target, $this->baseScript($site, $user, $path, $php, $probe, $cache));
+
+        if ($passwords !== null) {
+            $this->root($target, "install -d -m 755 /etc/nginx/htpasswd\ncat > /etc/nginx/htpasswd/{$site->domain} <<'HTPASSWD'\n{$passwords}\nHTPASSWD\nchmod 644 /etc/nginx/htpasswd/{$site->domain}");
+        }
+
+        $lines = [
+            'PHP '.$php.': '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes.",
+            $cache ? "Page cache: {$cache['duration']}{$cache['duration_unit']} with the path, cookie and query parameter rules of SpinupWP; ".($site->is_wordpress ? 'purged through the SpinupWP plugin.' : 'it expires by itself, the site has no plugin that purges it.') : 'No page cache, as on SpinupWP.',
+            'Brotli and gzip compression for text responses.',
+        ];
+
+        $certificates = "/etc/letsencrypt/live/{$site->domain}";
+
+        if ($inPlace) {
+            [$certificates, $lines[]] = $this->certificateInPlace($site, $source, $target, $path);
+        } else {
+            $lines[] = $this->ensureCertificate($site, $target);
+        }
+
+        $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $path, $php, $cache, $rules, $probe, $certificates, $protected)."\nVHOST\nnginx -t && systemctl reload nginx");
+        $lines[] = 'Nginx vhost written: HTTPS, redirects from HTTP and from the additional domains'
+            .(($rules['xmlrpc_protected'] ?? false) ? ', XML-RPC blocked' : '')
+            .(($rules['uploads_directory_protected'] ?? false) ? ', no PHP in the uploads directory' : '')
+            .($protected ? ', password protection with the users it had' : '').'.';
+
+        // The site is up with the certificate it had on SpinupWP. Its replacement is asked for now that the vhost
+        // answers the challenge; if that does not work yet, the last step asks again.
+        if (str_starts_with($certificates, self::CARRIED_OVER)) {
+            $lines[] = $this->replaceCarriedOverCertificate($site, $target, $path)
+                ?? '! A new certificate could not be issued yet. The site keeps running on the one from SpinupWP; the last step asks for it again.';
+        }
+
+        if ($probe['crontab'] !== '' && $inPlace) {
+            $lines[] = 'Cron entries of the site user are prepared in /root/'.$user.'.crontab and installed with the last step, after the site was looked at.';
+        } elseif ($probe['crontab'] !== '') {
+            $lines[] = 'Cron entries of the site user are prepared in /root/'.$user.'.crontab and installed after DNS was switched, so nothing runs twice.';
+        }
+
+        return $lines;
+    }
+
+    /**
+     * What has to happen once DNS points at the new server: cron entries start, and the certificate is issued
+     * again over HTTP so that it renews by itself.
+     *
+     * @return list<string>
+     */
+    public function finish(Site $site, Server $target, ?string $path = null, bool $inPlace = false): array
+    {
+        if ($inPlace) {
+            $user = $site->systemUser();
+
+            if (trim($this->root($target, '[ -d '.self::CARRIED_OVER."/{$site->domain} ] && echo carried || echo own")) === 'carried'
+                && $this->replaceCarriedOverCertificate($site, $target, $path) === null) {
+                throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $site->hostnames()).'. The site runs on the certificate it had on SpinupWP, which does not renew. '
+                    .Str::limit($this->root($target, "tail -n 6 /root/certbot-{$site->domain}.log 2>/dev/null || true"), 400));
+            }
+
+            // The certificate renews by itself; only the cron entries were held back.
+            $this->root($target, <<<BASH
+            [ -f /root/{$user}.crontab ] && crontab -u {$user} /root/{$user}.crontab
+            mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+            printf '#!/bin/sh\\nsystemctl reload nginx\\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh && chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+            BASH);
+
+            return ['Cron entries of the site user are installed.', 'The certificate renews by itself over HTTP.'];
+        }
+
+        $user = $site->systemUser();
+        $path = TransferScript::sitePath(Panel::Vito, $site, $path);
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+
+        $this->root($target, <<<BASH
+        [ -f /root/{$user}.crontab ] && crontab -u {$user} /root/{$user}.crontab
+        mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+        printf '#!/bin/sh\\nsystemctl reload nginx\\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh && chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+        certbot certonly --webroot -w {$path} {$domains} --cert-name {$site->domain} --force-renewal --non-interactive --agree-tos --register-unsafely-without-email
+        systemctl reload nginx
+        BASH);
+
+        return ['Cron entries of the site user are installed.', 'The certificate was issued again over HTTP and renews by itself from now on.'];
+    }
+
+    /**
+     * Read the PHP settings in effect, the PHP extensions and the crontab of the site on its SpinupWP server.
+     *
+     * @return array{ini: array<string, string>, pm: string, children: int, modules: list<string>, crontab: string}
+     */
+    public function probe(Site $site, Server $source): array
+    {
+        $file = 'probe-'.Str::lower(Str::random(16)).'.php';
+        $keys = var_export(self::INI, true);
+        $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; echo json_encode(["ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
+
+        // A site behind a password, or one whose front controller swallows the request, does not answer the probe.
+        // Then the settings are read from the configuration of PHP-FPM and of the pool of the site instead.
+        $version = preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? $site->php_version : '';
+        $fallback = '$k = '.$keys.'; $ini = array_map("ini_get", array_combine($k, $k)); $pool = (string) @file_get_contents((string) getenv("POOL"));'
+            .' foreach ($k as $key) { if (preg_match("/^php_(?:admin_)?value\\[".preg_quote($key, "/")."\\]\\s*=\\s*(.+)$/m", $pool, $m)) { $ini[$key] = trim($m[1]); } }'
+            .' preg_match("/^pm\\s*=\\s*(\\w+)/m", $pool, $pm); preg_match("/^pm\\.max_children\\s*=\\s*(\\d+)/m", $pool, $children);'
+            .' echo json_encode(["ini" => $ini, "pm" => $pm[1] ?? "dynamic", "children" => (int) ($children[1] ?? 5), "modules" => array_map("strtolower", get_loaded_extensions()), "source" => "configuration"]);';
+
+        $script = "cd /sites/{$site->domain}/files || exit 1\ncat > {$file} <<'PROBE'\n{$php}\nPROBE\n"
+            ."OUT=\$(curl -sk --resolve {$site->domain}:443:127.0.0.1 https://{$site->domain}/{$file}); rm -f {$file}\n"
+            ."case \"\$OUT\" in\n  '{\"ini\"'*) echo \"\$OUT\" ;;\n  *)\n"
+            ."    V={$version}; [ -n \"\$V\" ] || V=\$(php -r 'echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;')\n"
+            ."    export POOL=\$(grep -lE \"^user *= *\$(whoami)\$\" /etc/php/\$V/fpm/pool.d/*.conf 2>/dev/null | head -n 1)\n"
+            ."    php\$V -c /etc/php/\$V/fpm/php.ini <<'FALLBACK'\n<?php {$fallback}\nFALLBACK\n    ;;\nesac\n"
+            ."echo; echo '---CRONTAB---'; crontab -l 2>/dev/null | grep -v '^#' || true\n";
+
+        $output = $this->ssh($source, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp), 'bash -s', $script);
+        [$json, $crontab] = array_pad(explode('---CRONTAB---', $output, 2), 2, '');
+        $data = json_decode(trim($json), true);
+
+        if (! is_array($data) || ! isset($data['ini'])) {
+            throw new RuntimeException("The PHP settings of {$site->domain} could not be read on {$source->name}.");
+        }
+
+        return [...$data, 'crontab' => trim($crontab)];
+    }
+
+    /**
+     * Everything on the target that does not need the certificate.
+     *
+     * @param  array{ini: array<string, string>, pm: string, children: int, modules: list<string>, crontab: string}  $probe
+     * @param  array<string, mixed>|null  $cache
+     */
+    private function baseScript(Site $site, string $user, string $path, string $php, array $probe, ?array $cache): string
+    {
+        $ini = collect($probe['ini'])->filter(fn ($value) => $value !== false && $value !== '')->map(fn ($value, $key) => "{$key} = {$value}")->implode("\n");
+        $pm = $probe['pm'] === 'static' ? 'static' : 'dynamic';
+        $children = max(5, (int) $probe['children']);
+        $modules = implode(' ', array_map(fn (string $module) => "php{$php}-".str_replace('_', '-', $module), array_filter($probe['modules'], fn (string $module) => preg_match('/^[a-z0-9_]+$/', $module) === 1)));
+        $oldPath = "/sites/{$site->domain}/files";
+        $crontab = str_replace([$oldPath.'/', $oldPath, "/sites/{$site->domain}"], [$path.'/', $path, "/home/{$user}"], $probe['crontab']);
+        $crontab = preg_replace('#\bphp8\.\d\b#', "php{$php}", $crontab);
+        $cacheConf = $cache ? $this->cacheConf($user, $cache) : '';
+        $purge = $this->purgeScript($user);
+
+        return <<<BASH
+        set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y -q libnginx-mod-http-brotli-filter libnginx-mod-http-brotli-static >/dev/null 2>&1 || true
+        for package in {$modules}; do dpkg -s \$package >/dev/null 2>&1 || apt-get install -y -q \$package >/dev/null 2>&1 || true; done
+        command -v wp >/dev/null || { curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp; }
+
+        cat > /etc/php/{$php}/mods-available/{$user}.ini <<'INI'
+        ; Settings {$site->domain} ran with on its SpinupWP server.
+        {$ini}
+        INI
+        ln -sf /etc/php/{$php}/mods-available/{$user}.ini /etc/php/{$php}/fpm/conf.d/99-{$user}.ini
+
+        POOL=/etc/php/{$php}/fpm/pool.d/{$user}.conf
+        sed -i -E 's/^pm = .*/pm = {$pm}/; s/^pm.max_children = .*/pm.max_children = {$children}/' \$POOL
+        # No open_basedir, as on SpinupWP: WordPress plugins resolve paths outside the home directory.
+        sed -i '/^php_admin_value\\[open_basedir\\]/d' \$POOL
+        php-fpm{$php} -t && systemctl restart php{$php}-fpm
+
+        cat > /etc/nginx/conf.d/compression.conf <<'NGX'
+        # Compress text responses with Brotli, and gzip for clients without it. The stock configuration only compresses HTML.
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_comp_level 5;
+        gzip_min_length 256;
+        gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/rss+xml application/atom+xml application/ld+json application/manifest+json image/svg+xml font/ttf font/otf application/vnd.ms-fontobject;
+        brotli on;
+        brotli_comp_level 5;
+        brotli_min_length 256;
+        brotli_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/rss+xml application/atom+xml application/ld+json application/manifest+json image/svg+xml font/ttf font/otf application/vnd.ms-fontobject;
+        NGX
+
+        install -d -o vito -g {$user} -m 750 /home/{$user}/cache
+        install -d -o {$user} -g {$user} -m 700 /home/{$user}/cache-purge /home/{$user}/vito-mu
+        cat > /etc/nginx/conf.d/cache-{$user}.conf <<'NGX'
+        {$cacheConf}
+        NGX
+        {$purge}
+
+        cat > /root/{$user}.crontab <<'CRON'
+        {$crontab}
+        CRON
+        [ -s /root/{$user}.crontab ] || rm -f /root/{$user}.crontab
+
+        if [ -f {$path}/wp-config.php ] && ! grep -q SPINUPWP_CACHE_PATH {$path}/wp-config.php; then
+            sed -i "0,/^define( *'WP_CACHE'/s||define( 'SPINUPWP_CACHE_PATH', '/home/{$user}/cache' );\\n&|" {$path}/wp-config.php
+        fi
+        [ -d {$path}/wp-content ] && install -d -o {$user} -g {$user} {$path}/wp-content/mu-plugins && install -o {$user} -g {$user} -m 644 /home/{$user}/vito-mu/vito-page-cache-purge.php {$path}/wp-content/mu-plugins/
+        true
+        BASH;
+    }
+
+    /**
+     * @param  array<string, mixed>  $cache  The page cache settings as SpinupWP reports them.
+     */
+    private function cacheConf(string $user, array $cache): string
+    {
+        $regex = fn (?string $value) => str_replace(['"', ';', "\n"], '', (string) $value);
+        $paths = $regex($cache['path_exclusions'] ?? '') ?: '^$';
+        $cookies = $regex($cache['cookie_exclusions'] ?? '') ?: '^$';
+        $ignored = $regex($cache['ignored_query_params'] ?? '');
+        $inactive = ($cache['duration'] ?? 1).($cache['duration_unit'] ?? 'h');
+
+        $conf = <<<NGX
+        # Page cache as it was configured on SpinupWP.
+        fastcgi_cache_path /home/{$user}/cache levels=1:2 keys_zone={$user}:100m max_size=2g inactive={$inactive} use_temp_path=off;
+        map \$request_uri \${$user}_skip_uri { default 0; "~*({$paths})" 1; }
+        map \$http_cookie \${$user}_skip_cookie { default 0; "~*({$cookies})" 1; }
+        map \$request_method \${$user}_skip_method { default 1; GET 0; HEAD 0; }
+        map "\${$user}_skip_uri\${$user}_skip_cookie\${$user}_skip_method" \${$user}_skip_cache { default 1; 000 0; }
+
+        # Query parameters that do not change the page are left out of the cache key. Nginx cannot remove all
+        # matches at once: each map removes one such parameter, up to ten per request.
+
+        NGX;
+
+        $previous = '$args';
+
+        for ($i = 1; $i <= 10; $i++) {
+            $conf .= $ignored === ''
+                ? "map {$previous} \${$user}_args_{$i} { default {$previous}; }\n"
+                : "map {$previous} \${$user}_args_{$i} { default {$previous}; \"~*^(?<{$user}a{$i}>.*?)(?:^|&)(?:{$ignored})(?:=[^&]*)?(?=&|\$)(?<{$user}b{$i}>.*)\$\" \"\${$user}a{$i}\${$user}b{$i}\"; }\n";
+            $previous = "\${$user}_args_{$i}";
+        }
+
+        return $conf
+            ."map {$previous} \${$user}_args_clean { default {$previous}; \"~^&+(?<{$user}c>.*)\$\" \${$user}c; }\n"
+            ."map \$request_uri \${$user}_path { default \$request_uri; \"~^(?<{$user}p>[^?]*)\" \${$user}p; }\n"
+            ."map \${$user}_args_clean \${$user}_cache_uri { default \"\${$user}_path?\${$user}_args_clean\"; \"\" \${$user}_path; }";
+    }
+
+    /**
+     * PHP runs as the site user and cannot delete cache files, which belong to Nginx. The SpinupWP plugin's purge
+     * requests are queued by a small must-use plugin and carried out by a service that watches the queue.
+     */
+    private function purgeScript(string $user): string
+    {
+        return <<<BASH
+        cat > /usr/local/bin/{$user}-cache-purge <<'SH'
+        #!/bin/bash
+        Q=/home/{$user}/cache-purge/queue; C=/home/{$user}/cache
+        [ -s "\$Q" ] || exit 0
+        mv "\$Q" "\$Q.work"
+        if grep -qx "ALL" "\$Q.work"; then
+            find "\$C" -mindepth 1 -type f -delete
+        else
+            while IFS= read -r url; do
+                rest=\${url#*://}; host=\${rest%%/*}; uri=/\${rest#*/}; [ "\$rest" = "\$host" ] && uri=/
+                for method in GET HEAD; do
+                    key=\$(printf '%s' "https\${method}\${host}\${uri}" | md5sum | cut -d' ' -f1)
+                    rm -f "\$C/\${key:31:1}/\${key:29:2}/\$key"
+                done
+            done < "\$Q.work"
+        fi
+        rm -f "\$Q.work"
+        SH
+        chmod 755 /usr/local/bin/{$user}-cache-purge
+        printf '[Unit]\\nDescription=Purge the Nginx page cache of {$user} on request\\n[Service]\\nType=oneshot\\nExecStart=/usr/local/bin/{$user}-cache-purge\\n' > /etc/systemd/system/{$user}-cache-purge.service
+        printf '[Unit]\\nDescription=Watch the page cache purge queue of {$user}\\n[Path]\\nPathChanged=/home/{$user}/cache-purge/queue\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/{$user}-cache-purge.path
+        systemctl daemon-reload && systemctl enable --now {$user}-cache-purge.path >/dev/null 2>&1
+        cat > /home/{$user}/vito-mu/vito-page-cache-purge.php <<'PHP'
+        <?php
+        /**
+         * Plugin Name: Page cache purge on Vito
+         * Description: Queues the purges of the SpinupWP plugin for the service that owns the Nginx cache files.
+         */
+        \$queue = static function (string \$line): void {
+            @file_put_contents('/home/{$user}/cache-purge/queue', \$line."\\n", FILE_APPEND | LOCK_EX);
+        };
+        add_action('spinupwp_site_purged', static fn () => \$queue('ALL'));
+        add_action('spinupwp_url_purged', static fn (\$url) => \$queue((string) \$url), 10, 1);
+        PHP
+        chown {$user}:{$user} /home/{$user}/vito-mu/vito-page-cache-purge.php
+        BASH;
+    }
+
+    /**
+     * Get a certificate before DNS points at the server, with a DNS challenge through the connected DNS provider.
+     */
+    private function ensureCertificate(Site $site, Server $target): string
+    {
+        if (trim($this->root($target, "[ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ] && echo yes || echo no")) === 'yes') {
+            return 'A certificate is in place.';
+        }
+
+        $hook = "#!/bin/bash\necho \"\$CERTBOT_DOMAIN \$CERTBOT_VALIDATION\" >> /root/acme/challenges\nfor i in \$(seq 1 100); do [ -f \"/root/acme/go-\$CERTBOT_DOMAIN\" ] && exit 0; sleep 3; done; exit 1\n";
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+
+        $this->root($target, "rm -rf /root/acme && mkdir -p /root/acme && cat > /root/acme/auth.sh <<'HOOK'\n{$hook}HOOK\nchmod +x /root/acme/auth.sh\n"
+            ."nohup certbot certonly --manual --preferred-challenges dns --manual-auth-hook /root/acme/auth.sh {$domains} --cert-name {$site->domain} --agree-tos --register-unsafely-without-email --non-interactive > /root/acme/certbot.log 2>&1 &\nsleep 1");
+
+        $created = [];
+
+        try {
+            foreach ($site->hostnames() as $index => $host) {
+                $line = retry(20, function () use ($target, $index) {
+                    $line = trim($this->root($target, 'sed -n '.($index + 1).'p /root/acme/challenges 2>/dev/null || true'));
+
+                    return $line !== '' ? $line : throw new RuntimeException('Let\'s Encrypt did not ask for the DNS challenge.');
+                }, 3000);
+
+                [$domain, $value] = explode(' ', $line, 2);
+                $provider = DnsRecord::query()->where('fqdn', $site->domain)->get()->first(fn (DnsRecord $record) => Dns::isAuthoritative($record->provider, $record->zone_domain))?->provider
+                    ?? throw new StepBlocked("No connected DNS provider serves {$site->domain}, so no certificate can be issued before DNS is switched.");
+                $client = Dns::client(Provider::from($provider));
+                $created[] = [$client, $client->addTxtRecord("_acme-challenge.{$domain}", $value)];
+
+                Sleep::for(45)->seconds();
+                $this->root($target, "touch /root/acme/go-{$domain}");
+            }
+
+            retry(20, fn () => trim($this->root($target, "[ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ] && echo yes || echo no")) === 'yes'
+                ? true
+                : throw new RuntimeException('Let\'s Encrypt did not issue the certificate: '.Str::limit($this->root($target, 'tail -5 /root/acme/certbot.log'), 300)), 5000);
+        } finally {
+            foreach ($created as [$client, $record]) {
+                rescue(fn () => $client->deleteRecord($record));
+            }
+
+            $this->root($target, 'rm -rf /root/acme');
+        }
+
+        return 'A Let\'s Encrypt certificate was issued through a DNS challenge, before DNS points at the server.';
+    }
+
+    /**
+     * The certificate for a site on a server that was rebuilt in place. The one the site had on SpinupWP is put
+     * back from the configuration backup where it is still good, so the site does not depend on Let's Encrypt
+     * answering at the moment it comes back. Without it a new one is issued over HTTP.
+     *
+     * @return array{0: string, 1: string} The directory with fullchain.pem and privkey.pem, and what was done.
+     */
+    private function certificateInPlace(Site $site, Server $source, Server $target, string $path): array
+    {
+        $live = "/etc/letsencrypt/live/{$site->domain}";
+        $carried = self::CARRIED_OVER."/{$site->domain}";
+
+        $state = trim($this->root($target, "if [ -f {$live}/fullchain.pem ]; then echo own; elif [ -f {$carried}/fullchain.pem ]; then echo carried; else echo none; fi"));
+
+        if ($state === 'own') {
+            return [$live, 'A certificate is in place.'];
+        }
+
+        $old = ConfigBackup::certificate($source, $site);
+
+        if ($state === 'carried') {
+            return [$carried, 'The certificate the site had on SpinupWP is in place'.($old ? ', valid until '.$old['expires']->toFormattedDateString() : '').'.'];
+        }
+
+        if ($old === null) {
+            return [$live, $this->ensureCertificateOverHttp($site, $target, $path)];
+        }
+
+        $this->root($target, "install -d -m 700 {$carried}\ncat > {$carried}/fullchain.pem <<'PEM'\n".trim($old['fullchain'])."\nPEM\n"
+            ."cat > {$carried}/privkey.pem <<'PEM'\n".trim($old['privkey'])."\nPEM\nchmod 600 {$carried}/privkey.pem");
+
+        return [$carried, 'The certificate the site had on SpinupWP is in place, valid until '.$old['expires']->toFormattedDateString().'.'];
+    }
+
+    /**
+     * Ask for a new certificate over HTTP and switch the vhost over to it.
+     *
+     * @return string|null What was done, or null when Let's Encrypt did not issue it.
+     */
+    private function replaceCarriedOverCertificate(Site $site, Server $target, string $path): ?string
+    {
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+        $live = "/etc/letsencrypt/live/{$site->domain}";
+        $carried = self::CARRIED_OVER."/{$site->domain}";
+
+        $state = trim($this->root($target, <<<BASH
+        certbot certonly --webroot -w {$path} {$domains} --cert-name {$site->domain} --non-interactive --agree-tos --register-unsafely-without-email > /root/certbot-{$site->domain}.log 2>&1 || true
+        [ -f {$live}/fullchain.pem ] || { echo failed; exit 0; }
+        sed -i 's#{$carried}/#{$live}/#g' /etc/nginx/sites-available/{$site->domain}
+        nginx -t && systemctl reload nginx && rm -rf {$carried} && echo replaced
+        BASH));
+
+        return str_ends_with($state, 'replaced') ? 'A new certificate was issued over HTTP and replaced it; it renews by itself.' : null;
+    }
+
+    /**
+     * Get a certificate over HTTP. On a server that was rebuilt in place DNS points here already, and the vhost
+     * Vito wrote for the new site serves the challenge from the directory of the site.
+     */
+    private function ensureCertificateOverHttp(Site $site, Server $target, string $path): string
+    {
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+
+        $state = trim($this->root($target, <<<BASH
+        if [ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ]; then echo present; exit 0; fi
+        certbot certonly --webroot -w {$path} {$domains} --cert-name {$site->domain} --non-interactive --agree-tos --register-unsafely-without-email > /root/certbot-{$site->domain}.log 2>&1 || true
+        [ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ] && echo issued || tail -n 8 /root/certbot-{$site->domain}.log
+        BASH));
+
+        return match (true) {
+            str_ends_with($state, 'present') => 'A certificate is in place.',
+            str_ends_with($state, 'issued') => 'A Let\'s Encrypt certificate was issued over HTTP; it renews by itself.',
+            default => throw new RuntimeException("Let's Encrypt did not issue a certificate for ".implode(', ', $site->hostnames()).'. Every one of these names has to point at '.$target->ip_address.'. '.Str::limit($state, 400)),
+        };
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $cache
+     * @param  array<string, mixed>  $rules
+     * @param  array{ini: array<string, string>}  $probe
+     */
+    private function vhost(Site $site, string $user, string $path, string $php, ?array $cache, array $rules, array $probe, ?string $certificates = null, bool $protected = false): string
+    {
+        $aliases = implode(' ', $site->additional_domains ?? []);
+        $all = implode(' ', $site->hostnames());
+        $certificates ??= "/etc/letsencrypt/live/{$site->domain}";
+        $ssl = "ssl_certificate {$certificates}/fullchain.pem;\n    ssl_certificate_key {$certificates}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;";
+        $bodySize = strtolower((string) ($probe['ini']['post_max_size'] ?? '64M'));
+        $duration = ($cache['duration'] ?? 1).($cache['duration_unit'] ?? 'h');
+
+        $auth = $protected ? "\n    auth_basic \"Restricted\";\n    auth_basic_user_file /etc/nginx/htpasswd/{$site->domain};" : '';
+        $openChallenge = $protected ? ' auth_basic off;' : '';
+
+        $hardening = (($rules['xmlrpc_protected'] ?? false) ? "    location = /xmlrpc.php { deny all; }\n" : '')
+            .(($rules['uploads_directory_protected'] ?? false) ? "    location ~* ^/wp-content/uploads/.*\\.php\$ { deny all; }\n" : '');
+
+        $cacheDirectives = $cache ? <<<NGX
+
+                fastcgi_cache {$user};
+                fastcgi_cache_key "\$scheme\$request_method\$host\${$user}_cache_uri";
+                fastcgi_cache_valid 200 301 302 {$duration};
+                fastcgi_cache_bypass \${$user}_skip_cache;
+                fastcgi_no_cache \${$user}_skip_cache;
+                fastcgi_cache_use_stale error timeout updating http_500 http_503;
+                fastcgi_cache_lock on;
+                fastcgi_ignore_headers Cache-Control Expires;
+        NGX : '';
+
+        $aliasServer = $aliases === '' ? '' : <<<NGX
+
+        server {
+            listen 443 ssl;
+            listen [::]:443 ssl;
+            http2 on;
+            server_name {$aliases};
+            {$ssl}
+            return 301 https://{$site->domain}\$request_uri;
+        }
+
+        NGX;
+
+        return <<<NGX
+        # {$site->domain}, migrated from SpinupWP. Written by the Vito migrator; vhost generation is switched off
+        # for this site in Vito, because Vito has no page cache and no WordPress hardening rules.
+        server {
+            listen 80;
+            listen [::]:80;
+            server_name {$all};
+
+            location ^~ /.well-known/acme-challenge/ { root {$path}; allow all; try_files \$uri =404; }
+            location / { return 301 https://{$site->domain}\$request_uri; }
+        }
+        {$aliasServer}
+        server {
+            listen 443 ssl;
+            listen [::]:443 ssl;
+            http2 on;
+            server_name {$site->domain};
+            root {$path};
+            index index.php index.html;
+            charset utf-8;
+            {$ssl}{$auth}
+
+            access_log /var/log/nginx/{$site->domain}-access.log;
+            error_log  /var/log/nginx/{$site->domain}-error.log error;
+            client_max_body_size {$bodySize};
+
+            add_header X-Frame-Options "SAMEORIGIN" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-XSS-Protection "1; mode=block" always;
+            add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+            add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+            add_header Fastcgi-Cache \$upstream_cache_status always;
+
+            location ^~ /.well-known/acme-challenge/ { allow all;{$openChallenge} try_files \$uri =404; }
+            location ~ /\\.(?!well-known).* { deny all; }
+        {$hardening}
+            location ~* \\.(?:css|js|jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\$ {
+                expires 1y;
+                access_log off;
+                try_files \$uri /index.php?\$args;
+            }
+
+            location / {
+                try_files \$uri \$uri/ /index.php?\$args;
+            }
+
+            location ~ \\.php\$ {
+                try_files \$uri =404;
+                fastcgi_pass unix:/run/php/php{$php}-fpm-{$user}.sock;
+                fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+                include fastcgi_params;
+                fastcgi_hide_header X-Powered-By;
+                fastcgi_read_timeout 60s;
+                fastcgi_buffers 16 16k;
+                fastcgi_buffer_size 32k;
+        {$cacheDirectives}
+            }
+        }
+        NGX;
+    }
+
+    private function root(Server $server, string $script): string
+    {
+        return $this->ssh($server, TransferScript::loginUser(Panel::Vito), 'sudo bash -s', $script);
+    }
+
+    private function ssh(Server $server, string $user, string $command, string $input): string
+    {
+        return Process::timeout(600)->input($input)->run([
+            'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new',
+            '-p', (string) $server->ssh_port, "{$user}@{$server->ip_address}", $command,
+        ])->throw()->output();
+    }
+}

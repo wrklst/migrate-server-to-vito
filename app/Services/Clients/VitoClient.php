@@ -1,0 +1,231 @@
+<?php
+
+namespace App\Services\Clients;
+
+use App\Enums\Provider;
+use App\Models\Server;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Response;
+use RuntimeException;
+
+class VitoClient extends ApiClient
+{
+    public static function provider(): Provider
+    {
+        return Provider::Vito;
+    }
+
+    public function test(): string
+    {
+        $projects = array_column($this->projects(), 'name');
+
+        return 'Connected. Projects: '.(implode(', ', $projects) ?: 'none').'.';
+    }
+
+    /**
+     * The projects the API key can access.
+     *
+     * @return list<array{id: int, name: string}>
+     */
+    public function projects(): array
+    {
+        return array_map(
+            fn (array $project) => ['id' => (int) $project['id'], 'name' => (string) $project['name']],
+            $this->paginate($this->request(), 'projects'),
+        );
+    }
+
+    public function publicKey(): ?string
+    {
+        return $this->connection->value('public_key');
+    }
+
+    /**
+     * The servers of every project, each tagged with the ID of its project.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function servers(): array
+    {
+        $servers = [];
+
+        foreach ($this->projects() as $project) {
+            foreach ($this->paginate($this->project($project['id']), 'servers') as $server) {
+                $servers[] = [...$server, 'project_id' => $project['id']];
+            }
+        }
+
+        return $servers;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function server(Server $server): array
+    {
+        return $this->unwrap($this->forServer($server)->get(''));
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    public function createServer(int $projectId, array $payload): array
+    {
+        return $this->unwrap($this->project($projectId)->post('servers', $payload));
+    }
+
+    /**
+     * Remove a server from Vito. The machine itself is never deleted at its provider.
+     */
+    public function deleteServer(Server $server): void
+    {
+        $this->forServer($server)->delete('', ['delete_from_provider' => false]);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function sites(Server $server): array
+    {
+        return $this->paginate($this->forServer($server), 'sites');
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    public function createSite(Server $server, array $payload): array
+    {
+        return $this->unwrap($this->forServer($server)->post('sites', $payload));
+    }
+
+    /**
+     * The source controls (GitHub, GitLab …) sites of the project can be created from.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function sourceControls(int $projectId): array
+    {
+        return $this->paginate($this->project($projectId), 'source-controls');
+    }
+
+    /**
+     * Create a worker (a process kept running by Supervisor) for a site.
+     *
+     * @param  array{name: string, command: string, user: string, numprocs: int}  $worker
+     */
+    public function createWorker(Server $server, int $siteId, array $worker): void
+    {
+        $this->forServer($server)->post("workers/{$siteId}", [...$worker, 'auto_start' => true, 'auto_restart' => true])->throw();
+    }
+
+    public function updateDeploymentScript(Server $server, int $siteId, string $script): void
+    {
+        $this->forServer($server)->put("sites/{$siteId}/deployment-script", ['script' => $script])->throw();
+    }
+
+    /**
+     * Create a database together with a user that owns it.
+     *
+     * @return array<string, mixed>
+     */
+    public function createDatabase(Server $server, string $name, string $username, string $password): array
+    {
+        return $this->unwrap($this->forServer($server)->post('databases', [
+            'name' => $name,
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+            'username' => $username,
+            'password' => $password,
+        ]));
+    }
+
+    public function createCronJob(Server $server, string $user, string $command, string $expression): void
+    {
+        $this->forServer($server)->post('cronjobs', [
+            'command' => $command,
+            'user' => $user,
+            'frequency' => 'custom',
+            'custom' => $expression,
+        ]);
+    }
+
+    /**
+     * Let a public key log in as the given user of the server.
+     */
+    public function deployKey(Server $server, string $name, string $publicKey, string $user): void
+    {
+        $this->forServer($server)->post('ssh-keys', ['name' => $name, 'public_key' => trim($publicKey), 'user' => $user]);
+    }
+
+    /**
+     * Stop Vito from rewriting the vhost of a site, for sites whose vhost is written by the migrator.
+     */
+    public function disableVhostGeneration(Server $server, int $siteId): void
+    {
+        $this->forServer($server)->put("sites/{$siteId}/vhost-generation", ['vhost_generation_enabled' => false]);
+    }
+
+    public function enableSsl(Server $server, int $siteId): void
+    {
+        $this->forServer($server)->post("sites/{$siteId}/enable-ssl");
+    }
+
+    public function deleteSite(Server $server, int $siteId): void
+    {
+        $this->forServer($server)->delete("sites/{$siteId}");
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private function paginate(PendingRequest $request, string $path): array
+    {
+        $items = [];
+        $page = 1;
+
+        do {
+            $response = $request->get($path, ['page' => $page++]);
+            $body = $response->json() ?? [];
+
+            // Some Vito lists are paginated under "data", others are returned as a plain list.
+            if (array_is_list($body)) {
+                return $body;
+            }
+
+            $items = [...$items, ...($body['data'] ?? [])];
+        } while (($body['links']['next'] ?? null) !== null && $page <= 50);
+
+        return $items;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function unwrap(Response $response): array
+    {
+        return $response->json('data') ?? $response->json() ?? [];
+    }
+
+    private function forServer(Server $server): PendingRequest
+    {
+        if ($server->vito_id === null || $server->vito_project_id === null) {
+            throw new RuntimeException("{$server->name} is not known in Vito. Sync the inventory first.");
+        }
+
+        return $this->request("projects/{$server->vito_project_id}/servers/{$server->vito_id}");
+    }
+
+    private function project(int $projectId): PendingRequest
+    {
+        return $this->request("projects/{$projectId}");
+    }
+
+    private function request(string $path = ''): PendingRequest
+    {
+        $url = rtrim($this->connection->value('url'), '/');
+
+        return $this->http(rtrim("{$url}/api/{$path}", '/'))->withToken($this->connection->value('token'));
+    }
+}

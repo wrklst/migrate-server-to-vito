@@ -1,0 +1,324 @@
+<?php
+
+namespace App\Services;
+
+use App\Enums\SetupSupport;
+use App\Models\Server;
+use App\Models\SetupItem;
+use App\Models\Site;
+
+/**
+ * Records everything a site or server is set up with on its old panel, and whether the migration
+ * carries it over. Whatever is not carried over blocks the move until support for it was added
+ * or somebody took it on by hand.
+ */
+class SetupAudit
+{
+    /**
+     * What each kind of setup is, and what the migration does with it.
+     *
+     * @var array<string, array{label: string, outcome: string}>
+     */
+    public const array CATALOG = [
+        'domains' => ['label' => 'Additional domains', 'outcome' => 'Added to the Vito site as aliases and repointed in DNS. They serve the site directly; redirects between them are left to the application.'],
+        'php' => ['label' => 'PHP version', 'outcome' => 'Every site runs on PHP '.VitoServices::PHP_VERSION.' in Vito, whatever version it ran before. Test sites that come from an older version.'],
+        'https' => ['label' => 'HTTPS', 'outcome' => "A new Let's Encrypt certificate is requested in Vito after DNS was switched."],
+        'database' => ['label' => 'Database', 'outcome' => 'A database and user are created in Vito; the data is copied with the copy commands.'],
+        'redis' => ['label' => 'Redis', 'outcome' => 'Redis is installed on the rebuilt server.'],
+        'database_server' => ['label' => 'Database server', 'outcome' => 'The same database server is installed, in the same or the next newer version Vito offers.'],
+        'cron' => ['label' => 'Scheduled commands', 'outcome' => 'Start on the Vito server right after DNS was switched, with paths adjusted, so nothing runs twice.'],
+        'page_cache' => ['label' => 'Nginx page cache', 'outcome' => 'Set up again on the Vito server with the same duration and the same path, cookie and query parameter rules. WordPress sites purge it through the SpinupWP plugin as before; other sites let it expire.'],
+        'basic_auth' => ['label' => 'Password protection', 'outcome' => 'The password file is taken from the configuration backup of the server and the whole site asks for it again on Vito. Without that backup the site is not set up.'],
+        'git' => ['label' => 'Git deployment', 'outcome' => 'The site is created in Vito from its repository through the source control of the same owner, with the deploy script of the old panel rewritten for Vito (paths, PHP version, no sudo). Push-to-deploy has to be switched on in Vito by hand; that setting has no API.'],
+        'workers' => ['label' => 'Background processes of the site', 'outcome' => 'Created as workers of the site in Vito with the last step, once the site is in place, with the same command and number of processes.'],
+        'backups' => ['label' => 'Scheduled backups', 'outcome' => 'Vito has no API for backups. The plan ends with a step that lists every site with its old schedule, to be set up in Vito by hand.'],
+        'nginx_rules' => ['label' => 'Nginx hardening rules', 'outcome' => 'Written into the vhost on the Vito server: XML-RPC and PHP in the uploads directory are blocked where they were.'],
+        'domain_redirects' => ['label' => 'Domain redirects', 'outcome' => 'Additional domains redirect to the main domain on Vito as they did. A redirect to anywhere else is not recreated.'],
+        'redirect_rules' => ['label' => 'Redirect rules', 'outcome' => 'Path redirects configured in the panel are not recreated.'],
+        'disabled' => ['label' => 'Disabled site', 'outcome' => 'The site is switched off on the old panel; after the move it would be live.'],
+        'unknown_database' => ['label' => 'Database unknown', 'outcome' => 'The old panel does not tell which database the site uses. Where a server is rebuilt in place, recording the settings of the site finds it in the configuration of the application.'],
+        'zero_downtime' => ['label' => 'Zero-downtime deployments', 'outcome' => 'The site is created in Vito from its repository as a site that is updated in place, and the deploy script is rewritten for that. Deployments are no longer free of downtime unless modern deployment is switched on for the site in Vito.'],
+        'wildcards' => ['label' => 'Wildcard subdomains', 'outcome' => 'Wildcard domains and certificates are not set up in Vito.'],
+        'runtime' => ['label' => 'Non-PHP application', 'outcome' => 'The site is created as a PHP site, which does not run this kind of application.'],
+        'maintenance' => ['label' => 'Maintenance mode', 'outcome' => 'The site is in maintenance mode on the old panel.'],
+        'background_processes' => ['label' => 'Background processes without a site', 'outcome' => 'Processes that do not run in the directory of a site on the same server are not recreated: they belong to a site that lives elsewhere, or to software that was installed by hand.'],
+        'server_cron' => ['label' => 'Server-wide scheduled jobs', 'outcome' => 'Scheduled jobs that do not belong to a site on the same server are not recreated: they run scripts or software that was installed on the old machine by hand.'],
+        'postgres' => ['label' => 'PostgreSQL', 'outcome' => 'The copy commands only export and import MySQL and MariaDB databases.'],
+        'timezone' => ['label' => 'Server timezone', 'outcome' => 'Set on the rebuilt server by the command that also authorizes the Vito key.'],
+        'unreadable' => ['label' => 'Could not be inspected', 'outcome' => 'Part of the setup could not be read from the old panel, so it is unknown whether something would be lost.'],
+    ];
+
+    /**
+     * @param  array<string, mixed>  $data  The site as returned by the SpinupWP API.
+     */
+    public function spinupWpSite(Site $site, array $data): void
+    {
+        $items = $this->common($site);
+
+        if ($data['cron']['enabled'] ?? false) {
+            $interval = max(1, (int) ($data['cron']['interval'] ?? 5));
+
+            $items[] = $this->item('cron', SetupSupport::Automatic, "WordPress cron every {$interval} minutes", [
+                'jobs' => [['command' => 'php {path}/wp-cron.php > /dev/null 2>&1', 'expression' => "*/{$interval} * * * *"]],
+            ]);
+        }
+
+        if ($data['page_cache']['enabled'] ?? false) {
+            $items[] = $this->item('page_cache', SetupSupport::Automatic, sprintf('Cached for %s%s', $data['page_cache']['duration'] ?? '?', $data['page_cache']['duration_unit'] ?? ''), $data['page_cache']);
+        }
+
+        if ($data['basic_auth']['enabled'] ?? false) {
+            $items[] = $this->item('basic_auth', SetupSupport::Automatic, 'User '.($data['basic_auth']['username'] ?? '?'), $data['basic_auth']);
+        }
+
+        if (filled($data['git']['repo'] ?? null)) {
+            $items[] = $this->item('git', SetupSupport::Automatic, trim(sprintf(
+                "%s (%s)%s\n%s",
+                $data['git']['repo'],
+                $data['git']['branch'] ?? '?',
+                ($data['git']['push_enabled'] ?? false) ? ', push to deploy' : '',
+                $data['git']['deploy_script'] ?? '',
+            )), $data['git']);
+        }
+
+        if (($data['backups']['files'] ?? false) || ($data['backups']['database'] ?? false)) {
+            $items[] = $this->item('backups', SetupSupport::Manual, sprintf(
+                '%s, kept %s days, bucket %s',
+                implode(' and ', array_keys(array_filter(['files' => $data['backups']['files'] ?? false, 'database' => $data['backups']['database'] ?? false]))),
+                $data['backups']['retention_period'] ?? '?',
+                $data['backups']['storage_provider']['bucket'] ?? '?',
+            ), $data['backups']);
+        }
+
+        $rules = array_keys(array_filter([
+            'uploads directory protected' => $data['nginx']['uploads_directory_protected'] ?? false,
+            'XML-RPC protected' => $data['nginx']['xmlrpc_protected'] ?? false,
+            'subdirectory rewrite' => $data['nginx']['subdirectory_rewrite_in_place'] ?? false,
+        ]));
+
+        if ($rules !== []) {
+            $items[] = $this->item('nginx_rules', SetupSupport::Automatic, ucfirst(implode(', ', $rules)), $data['nginx']);
+        }
+
+        $redirects = collect($data['additional_domains'] ?? [])->filter(fn (array $domain) => $domain['redirect']['enabled'] ?? false);
+
+        // On Vito every additional domain redirects to the main domain. That is all SpinupWP offers in its dashboard,
+        // but the API could report another destination.
+        $elsewhere = $redirects->contains(fn (array $domain) => ! in_array(
+            strtolower(rtrim(preg_replace('#^https?://#', '', (string) ($domain['redirect']['destination'] ?? '')), '/')),
+            [strtolower($site->domain), ''],
+            true,
+        ));
+
+        if ($redirects->isNotEmpty() && (! $site->is_wordpress || $elsewhere)) {
+            $items[] = $this->item('domain_redirects', $elsewhere ? SetupSupport::Unsupported : SetupSupport::Automatic, $redirects->map(fn (array $domain) => "{$domain['domain']} → {$domain['redirect']['destination']}")->implode("\n"));
+        }
+
+        if (filled($data['disabled_at'] ?? null)) {
+            $items[] = $this->item('disabled', SetupSupport::Unsupported, "Disabled since {$data['disabled_at']}");
+        }
+
+        if (! $site->is_wordpress && ($data['database']['id'] ?? null) !== null && blank($site->database_name)) {
+            $items[] = $this->item('unknown_database', SetupSupport::Unsupported, 'Not a WordPress site, and SpinupWP only reports the ID of its database.');
+        }
+
+        $this->store($site->currentServer, $site, $items);
+    }
+
+    /**
+     * @param  array<string, mixed>  $data  The server as returned by the SpinupWP API.
+     */
+    public function spinupWpServer(Server $server, array $data): void
+    {
+        $items = [
+            $this->item('redis', SetupSupport::Automatic, 'Used for the WordPress object cache'),
+            $this->item('database_server', SetupSupport::Automatic, $this->databaseDetail($server)),
+        ];
+
+        if (($data['timezone'] ?? 'UTC') !== 'UTC') {
+            $items[] = $this->item('timezone', SetupSupport::Automatic, $data['timezone'], ['timezone' => $data['timezone']]);
+        }
+
+        $this->store($server, null, $items);
+    }
+
+    /**
+     * @param  array<string, mixed>  $data  The site attributes from the Forge API.
+     * @param  array{redirects: ?list<array<string, mixed>>, security: ?list<array<string, mixed>>, jobs: ?list<array<string, mixed>>, processes?: list<array<string, mixed>>}  $extras
+     */
+    public function forgeSite(Site $site, array $data, array $extras): void
+    {
+        $items = $this->common($site);
+        $path = '/home/'.($site->site_user ?: 'forge')."/{$site->domain}";
+
+        if ($extras['jobs'] ?? []) {
+            $items[] = $this->item('cron', SetupSupport::Automatic, collect($extras['jobs'])->map(fn (array $job) => "{$job['cron']}  {$job['command']}")->implode("\n"), [
+                'jobs' => array_map(fn (array $job) => [
+                    'command' => str_replace($path, '{path}', $job['command']),
+                    'expression' => $job['cron'],
+                ], $extras['jobs']),
+            ]);
+        }
+
+        if (filled($data['repository']['url'] ?? null)) {
+            $items[] = $this->item('git', SetupSupport::Automatic, trim(sprintf(
+                "%s (%s)%s\n%s",
+                $data['repository']['url'],
+                $data['repository']['branch'] ?? '?',
+                ($data['quick_deploy'] ?? false) ? ', quick deploy' : '',
+                $data['deployment_script'] ?? '',
+            )), [
+                'repo' => $data['repository']['url'],
+                'branch' => $data['repository']['branch'] ?? null,
+                'push_enabled' => (bool) ($data['quick_deploy'] ?? false),
+                'deploy_script' => $data['deployment_script'] ?? '',
+                'forge' => true,
+                'laravel' => ($data['app_type'] ?? null) === 'Laravel' || str_contains((string) ($data['deployment_script'] ?? ''), 'artisan'),
+            ]);
+        }
+
+        if (($data['zero_downtime_deployments'] ?? false) && filled($data['repository']['url'] ?? null)) {
+            $items[] = $this->item('zero_downtime', SetupSupport::Automatic, 'Keeps '.($data['deployment_retention'] ?? '?').' releases');
+        } elseif ($data['zero_downtime_deployments'] ?? false) {
+            $items[] = $this->item('zero_downtime', SetupSupport::Unsupported, 'Release directories without a repository to create the site from');
+        }
+
+        if ($extras['processes'] ?? []) {
+            $items[] = $this->item('workers', SetupSupport::Automatic, collect($extras['processes'])->map(fn (array $process) => ($process['processes'] ?? 1).' × '.$process['command'])->implode("\n"), [
+                'processes' => array_map(fn (array $process) => [
+                    'command' => $process['command'],
+                    'directory' => $process['directory'] ?? null,
+                    'processes' => max(1, (int) ($process['processes'] ?? 1)),
+                ], $extras['processes']),
+            ]);
+        }
+
+        if ($data['wildcards'] ?? false) {
+            $items[] = $this->item('wildcards', SetupSupport::Unsupported, "*.{$site->domain}");
+        }
+
+        if (in_array($data['app_type'] ?? null, ['Next.js', 'Nuxt.js', 'Minecraft'], true)) {
+            $items[] = $this->item('runtime', SetupSupport::Unsupported, $data['app_type']);
+        }
+
+        if ($data['maintenance_mode']['enabled'] ?? false) {
+            $items[] = $this->item('maintenance', SetupSupport::Unsupported, 'Enabled');
+        }
+
+        if ($extras['redirects'] ?? []) {
+            $items[] = $this->item('redirect_rules', SetupSupport::Unsupported, collect($extras['redirects'])->map(fn (array $rule) => "{$rule['from']} → {$rule['to']} ({$rule['type']})")->implode("\n"));
+        }
+
+        if ($extras['security'] ?? []) {
+            $items[] = $this->item('basic_auth', SetupSupport::Unsupported, collect($extras['security'])->map(fn (array $rule) => trim("{$rule['name']} ".($rule['path'] ?? '')))->implode("\n"));
+        }
+
+        if (in_array(null, [$extras['redirects'] ?? null, $extras['security'] ?? null, $extras['jobs'] ?? null], true)) {
+            $items[] = $this->item('unreadable', SetupSupport::Unsupported, 'Redirect rules, security rules or scheduled jobs of the site could not be read from Forge.');
+        }
+
+        $this->store($site->currentServer, $site, $items);
+    }
+
+    /**
+     * @param  array<string, mixed>  $data  The server attributes from the Forge API.
+     * @param  array{processes: ?list<array<string, mixed>>, jobs: ?list<array<string, mixed>>}  $extras
+     */
+    public function forgeServer(Server $server, array $data, array $extras): void
+    {
+        $items = [];
+
+        if ($server->has_redis) {
+            $items[] = $this->item('redis', SetupSupport::Automatic, 'Installed on the server');
+        }
+
+        if (filled($server->database_server)) {
+            $items[] = str_starts_with($server->database_server, 'postgres')
+                ? $this->item('postgres', SetupSupport::Unsupported, $server->database_server)
+                : $this->item('database_server', SetupSupport::Automatic, $this->databaseDetail($server));
+        }
+
+        if ($extras['processes'] ?? []) {
+            $items[] = $this->item('background_processes', SetupSupport::Unsupported, collect($extras['processes'])->map(fn (array $process) => "{$process['user']}: {$process['command']}".(filled($process['directory'] ?? null) ? " (in {$process['directory']})" : ''))->implode("\n"));
+        }
+
+        if ($extras['jobs'] ?? []) {
+            $items[] = $this->item('server_cron', SetupSupport::Unsupported, collect($extras['jobs'])->map(fn (array $job) => "{$job['cron']}  {$job['user']}: {$job['command']}")->implode("\n"));
+        }
+
+        if (($data['timezone'] ?? 'UTC') !== 'UTC') {
+            $items[] = $this->item('timezone', SetupSupport::Automatic, $data['timezone'], ['timezone' => $data['timezone']]);
+        }
+
+        if (in_array(null, [$extras['processes'] ?? null, $extras['jobs'] ?? null], true)) {
+            $items[] = $this->item('unreadable', SetupSupport::Unsupported, 'Background processes or scheduled jobs of the server could not be read from Forge.');
+        }
+
+        $this->store($server, null, $items);
+    }
+
+    /**
+     * What every site has, whatever panel it comes from.
+     *
+     * @return list<array{key: string, support: SetupSupport, detail: ?string, data: ?array<string, mixed>}>
+     */
+    private function common(Site $site): array
+    {
+        $items = [];
+
+        if ($site->additional_domains) {
+            $items[] = $this->item('domains', SetupSupport::Automatic, implode(', ', $site->additional_domains));
+        }
+
+        if ($site->php_version) {
+            $items[] = $this->item('php', SetupSupport::Automatic, "PHP {$site->php_version}");
+        }
+
+        if ($site->https_enabled) {
+            $items[] = $this->item('https', SetupSupport::Automatic, null);
+        }
+
+        if ($site->is_wordpress || filled($site->database_name)) {
+            $items[] = $this->item('database', SetupSupport::Automatic, $site->database_name ?: 'Read from wp-config.php');
+        }
+
+        return $items;
+    }
+
+    private function databaseDetail(Server $server): string
+    {
+        $target = collect(VitoServices::for($server))->firstWhere('type', 'database');
+
+        return ($server->database_server ?: 'unknown').($target ? " → {$target['name']} {$target['version']} on Vito" : '');
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $data
+     * @return array{key: string, support: SetupSupport, detail: ?string, data: ?array<string, mixed>}
+     */
+    private function item(string $key, SetupSupport $support, ?string $detail, ?array $data = null): array
+    {
+        return ['key' => $key, 'support' => $support, 'detail' => $detail, 'data' => $data];
+    }
+
+    /**
+     * Replace the recorded setup, keeping what was already taken on by hand.
+     *
+     * @param  list<array{key: string, support: SetupSupport, detail: ?string, data: ?array<string, mixed>}>  $items
+     */
+    private function store(Server $server, ?Site $site, array $items): void
+    {
+        $existing = SetupItem::query()->where('site_id', $site?->id)
+            ->when($site === null, fn ($query) => $query->where('server_id', $server->id))
+            ->get()
+            ->keyBy('key');
+
+        foreach ($items as $item) {
+            $record = $existing->pull($item['key']) ?? new SetupItem(['site_id' => $site?->id, 'key' => $item['key']]);
+
+            $record->fill([...$item, 'server_id' => $server->id])->save();
+        }
+
+        $existing->each->delete();
+    }
+}

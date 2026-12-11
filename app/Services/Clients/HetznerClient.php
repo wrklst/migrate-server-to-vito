@@ -1,0 +1,155 @@
+<?php
+
+namespace App\Services\Clients;
+
+use App\Enums\Provider;
+use App\Models\Server;
+use Illuminate\Http\Client\PendingRequest;
+use RuntimeException;
+
+class HetznerClient extends ApiClient
+{
+    public static function provider(): Provider
+    {
+        return Provider::Hetzner;
+    }
+
+    public function test(): string
+    {
+        $lines = [];
+
+        foreach ($this->projects() as $project) {
+            $count = $this->request($project['token'])->get('servers', ['per_page' => 1])->json('meta.pagination.total_entries', 0);
+            $lines[] = "{$project['name']}: {$count} servers";
+        }
+
+        return 'Connected. '.implode(', ', $lines).'.';
+    }
+
+    public function image(): string
+    {
+        return $this->connection->value('image');
+    }
+
+    /**
+     * The Hetzner Cloud projects whose tokens are saved.
+     *
+     * @return list<array{id: string, name: string, token: string}>
+     */
+    public function projects(): array
+    {
+        return $this->connection->accounts();
+    }
+
+    /**
+     * The servers of every project, each tagged with the project it belongs to.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function servers(): array
+    {
+        $servers = [];
+
+        foreach ($this->projects() as $project) {
+            $page = 1;
+
+            do {
+                $response = $this->request($project['token'])->get('servers', ['per_page' => 50, 'page' => $page]);
+
+                foreach ($response->json('servers', []) as $server) {
+                    $servers[] = [...$server, 'project' => $project];
+                }
+
+                $page = $response->json('meta.pagination.next_page');
+            } while ($page !== null);
+        }
+
+        return $servers;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function snapshot(Server $server, string $description): array
+    {
+        return $this->forServer($server)
+            ->post("servers/{$server->hetzner_id}/actions/create_image", ['type' => 'snapshot', 'description' => $description])
+            ->json();
+    }
+
+    /**
+     * Wipe the server and install a fresh image. The server keeps its IP addresses.
+     *
+     * @return array<string, mixed>
+     */
+    public function rebuild(Server $server): array
+    {
+        return $this->forServer($server)
+            ->post("servers/{$server->hetzner_id}/actions/rebuild", ['image' => $this->image()])
+            ->json();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function server(Server $server): array
+    {
+        return $this->forServer($server)->get("servers/{$server->hetzner_id}")->json('server', []);
+    }
+
+    public function imageStatus(Server $server, int $imageId): ?string
+    {
+        return $this->forServer($server)->get("images/{$imageId}")->json('image.status');
+    }
+
+    /**
+     * Run an action on the server, such as "reset", and return the answer of Hetzner.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    public function action(Server $server, string $action, array $payload = []): array
+    {
+        return $this->forServer($server)->post("servers/{$server->hetzner_id}/actions/{$action}", $payload)->json() ?? [];
+    }
+
+    public function rename(Server $server, string $name): void
+    {
+        $this->forServer($server)->put("servers/{$server->hetzner_id}", ['name' => $name]);
+    }
+
+    /**
+     * The ID of the given public key in the project of the server, uploading it when it is not there yet.
+     */
+    public function sshKeyId(Server $server, string $publicKey, string $name): int
+    {
+        $body = implode(' ', array_slice(explode(' ', trim($publicKey)), 0, 2));
+
+        foreach ($this->forServer($server)->get('ssh_keys', ['per_page' => 50])->json('ssh_keys', []) as $key) {
+            if (str_starts_with(trim($key['public_key']), $body)) {
+                return $key['id'];
+            }
+        }
+
+        return $this->forServer($server)->post('ssh_keys', ['name' => $name, 'public_key' => $body])->json('ssh_key.id');
+    }
+
+    /**
+     * A request with the token of the project the server was found in.
+     */
+    private function forServer(Server $server): PendingRequest
+    {
+        $project = collect($this->projects())->firstWhere('id', $server->hetzner_project);
+
+        if ($project === null) {
+            throw new RuntimeException("The Hetzner project of {$server->name} is not connected any more. Add its token in the settings and sync again.");
+        }
+
+        return $this->request($project['token']);
+    }
+
+    private function request(string $token): PendingRequest
+    {
+        return $this->http('https://api.hetzner.cloud/v1')->withToken($token);
+    }
+}

@@ -14,6 +14,8 @@ encrypted in the local database and are never shown again after saving.
 
 Notes:
 
+- **Archived Forge servers are ignored.** Forge keeps listing servers it has archived. They are not read, and a
+  server that is archived later disappears from the inventory with the next sync, together with its sites.
 - **Forge never deletes.** Deleting a server in Forge destroys the machine at the provider, so the tool only
   archives servers there.
 - **Hetzner tokens cover one project.** Servers are matched by IP address. A server that is in no connected project

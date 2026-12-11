@@ -6,13 +6,16 @@ use App\Enums\Panel;
 use App\Enums\Provider;
 use App\Models\Connection;
 use App\Models\DnsRecord;
+use App\Models\MigrationStep;
 use App\Models\Server;
+use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\Clients\ForgeClient;
 use App\Services\Clients\HetznerClient;
 use App\Services\Clients\SpinupWpClient;
 use App\Services\Clients\VitoClient;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Throwable;
 
 class InventorySync
@@ -133,6 +136,9 @@ class InventorySync
         $servers = array_values(array_filter($client->servers(), fn (array $data) => filled($data['ip_address'] ?? null)));
         $siteCount = 0;
 
+        // First, so a site that was last seen on an archived server is found on the live server it runs on now.
+        $gone = $this->forgetArchivedForgeServers(array_column($servers, 'ip_address'));
+
         foreach ($servers as $data) {
             $server = Server::query()->firstOrNew(['ip_address' => $data['ip_address']]);
 
@@ -228,7 +234,30 @@ class InventorySync
             ]);
         }
 
-        return sprintf('%d servers and %d sites read.', count($servers), $siteCount);
+        return sprintf('%d servers and %d sites read.', count($servers), $siteCount).($gone > 0 ? " {$gone} archived ".Str::plural('server', $gone).' removed from the inventory.' : '');
+    }
+
+    /**
+     * Drop servers that Forge no longer lists as live, with their sites and recorded setup. A server that was
+     * archived by a step of the current plan is no longer on Forge and is not touched here, and neither is one
+     * the plan still refers to.
+     *
+     * @param  list<string>  $liveIpAddresses
+     */
+    private function forgetArchivedForgeServers(array $liveIpAddresses): int
+    {
+        $gone = Server::query()->where('panel', Panel::Forge)->where('is_demo', false)->whereNotIn('ip_address', $liveIpAddresses)->get()
+            ->reject(fn (Server $server) => MigrationStep::query()->where('source_server_id', $server->id)->orWhere('target_server_id', $server->id)->exists());
+
+        foreach ($gone as $server) {
+            $sites = Site::query()->where('current_server_id', $server->id)->pluck('id');
+
+            SetupItem::query()->where('server_id', $server->id)->orWhereIn('site_id', $sites)->delete();
+            Site::query()->whereKey($sites)->delete();
+            $server->delete();
+        }
+
+        return $gone->count();
     }
 
     /**

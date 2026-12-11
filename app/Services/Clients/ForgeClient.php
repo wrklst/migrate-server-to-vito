@@ -33,7 +33,10 @@ class ForgeClient extends ApiClient
     }
 
     /**
-     * The servers of every organization the token can see, each tagged with its organization slug.
+     * The live servers of every organization the token can see, each tagged with its organization slug.
+     *
+     * Forge keeps listing servers that were archived: machines it has let go of, which often no longer exist.
+     * They are in its list of archives and carry "revoked". Neither kind is a server to migrate.
      *
      * @return list<array<string, mixed>>
      */
@@ -42,7 +45,13 @@ class ForgeClient extends ApiClient
         $servers = [];
 
         foreach ($this->organizations() as $organization) {
+            $archived = array_column($this->optional($organization['slug'], null, 'servers/archives') ?? [], 'id');
+
             foreach ($this->paginate("orgs/{$organization['slug']}/servers") as $server) {
+                if (($server['revoked'] ?? false) || in_array($server['id'], $archived)) {
+                    continue;
+                }
+
                 $servers[] = [...$server, 'organization' => $organization['slug']];
             }
         }
@@ -59,14 +68,14 @@ class ForgeClient extends ApiClient
     }
 
     /**
-     * A list that belongs to a server or site, or null when Forge did not let us read it.
+     * A list that belongs to a server, a site or, without a server, the organization; null when Forge did not let us read it.
      *
      * @return list<array<string, mixed>>|null
      */
-    public function optional(string $organization, int $serverId, string $path): ?array
+    public function optional(string $organization, ?int $serverId, string $path): ?array
     {
         try {
-            return $this->paginate("orgs/{$organization}/servers/{$serverId}/{$path}");
+            return $this->paginate($serverId === null ? "orgs/{$organization}/{$path}" : "orgs/{$organization}/servers/{$serverId}/{$path}");
         } catch (RequestException) {
             return null;
         }

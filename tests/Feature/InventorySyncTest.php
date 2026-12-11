@@ -73,7 +73,13 @@ test('forge servers and sites of every organization are read', function () {
         'forge.laravel.com/api/orgs?*' => Http::response(['data' => [['id' => '1', 'attributes' => ['name' => 'Acme', 'slug' => 'acme']]], 'meta' => ['next_cursor' => null]]),
         'forge.laravel.com/api/orgs/acme/servers?*' => Http::response(['data' => [[
             'id' => 31, 'attributes' => ['name' => 'forge-1', 'ip_address' => '203.0.113.9', 'ssh_port' => 22, 'php_version' => 'php84', 'ubuntu_version' => '22.04', 'size' => 'cx32', 'region' => 'fsn1'],
+        ], [
+            // Forge keeps listing servers it has archived.
+            'id' => 12, 'attributes' => ['name' => 'old-revoked', 'ip_address' => '203.0.113.50', 'revoked' => true],
+        ], [
+            'id' => 13, 'attributes' => ['name' => 'old-archived', 'ip_address' => '203.0.113.51', 'revoked' => false],
         ]], 'meta' => ['next_cursor' => null]]),
+        'forge.laravel.com/api/orgs/acme/servers/archives?*' => Http::response(['data' => [['id' => 13, 'attributes' => ['name' => 'old-archived']]], 'meta' => ['next_cursor' => null]]),
         'forge.laravel.com/api/orgs/acme/servers/31/sites?*' => Http::response(['data' => [[
             'id' => '77', 'attributes' => [
                 // As Forge answers since its API is organised by organisation: no aliases, the full path, "PHP 8.4".
@@ -105,8 +111,14 @@ test('forge servers and sites of every organization are read', function () {
         ], 'meta' => ['next_cursor' => null]]),
     ]);
 
+    // An archived server that an earlier sync still took for a live one, with a site and its recorded setup.
+    $archived = Server::factory()->create(['name' => 'old-archived', 'ip_address' => '203.0.113.51', 'panel' => Panel::Forge, 'forge_id' => 13]);
+    $orphan = Site::factory()->on($archived)->create(['domain' => 'gone.example']);
+    SetupItem::query()->create(['server_id' => $archived->id, 'site_id' => $orphan->id, 'key' => 'git', 'support' => 'unsupported']);
+
     $this->post(route('inventory.sync'))->assertSessionHas('success');
 
+    // Only the live server is left; archived ones are not read and no longer known.
     expect(Server::query()->sole())
         ->panel->toBe(Panel::Forge)->forge_id->toBe(31)->forge_organization->toBe('acme')
         ->and(Site::query()->sole())

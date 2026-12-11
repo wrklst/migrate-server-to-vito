@@ -950,7 +950,9 @@ class StepRunner
         $server = $step->targetServer;
 
         if ($server->hetzner_id === null) {
-            throw new StepBlocked("{$server->name} was not found in a connected Hetzner project. Do this step in the Hetzner console and mark it as done.");
+            throw new StepBlocked($server->hosted_at_hetzner === false
+                ? "{$server->name} is not at Hetzner. Do this step at its provider and mark it as done."
+                : "{$server->name} is at Hetzner in a project that is not connected. Add the token of that project in the settings and sync, or do this step in the Hetzner console and mark it as done.");
         }
 
         return $server;

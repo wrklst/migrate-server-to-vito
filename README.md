@@ -16,7 +16,7 @@ machine it runs on. It reads your inventory from the providers, records what eve
 what a migration would lose, and then walks through a plan of small steps, each of which can be looked at before it
 runs.
 
-- **Inventory**: servers and sites from SpinupWP and Forge, matched with Hetzner Cloud servers and with DNS records
+- **Inventory**: servers and sites from SpinupWP and Forge, matched with Hetzner Cloud servers by IP address and with DNS records
   at bunny.net and Cloudflare.
 - **Setup audit**: page cache, Nginx rules, redirects, password protection, cron, Git deployment, workers, backups,
   PHP settings. Everything is either carried over, turned into a step for a person, or it **stops the migration**

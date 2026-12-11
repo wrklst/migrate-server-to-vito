@@ -11,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 #[Fillable([
     'name', 'ip_address', 'ipv6_network', 'ssh_port', 'panel', 'spinupwp_id', 'forge_id', 'forge_organization', 'hetzner_id', 'hetzner_project', 'vito_id', 'vito_project_id',
-    'vito_status', 'ubuntu_version', 'database_server', 'has_redis', 'size', 'region', 'disk_total', 'disk_used', 'is_demo',
+    'vito_status', 'ubuntu_version', 'database_server', 'has_redis', 'size', 'region', 'disk_total', 'disk_used', 'is_demo', 'hosted_at_hetzner',
 ])]
 class Server extends Model
 {
@@ -68,6 +68,7 @@ class Server extends Model
     protected function casts(): array
     {
         return [
+            'hosted_at_hetzner' => 'boolean',
             'panel' => Panel::class,
             'ssh_port' => 'integer',
             'is_demo' => 'boolean',

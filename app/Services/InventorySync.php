@@ -31,7 +31,8 @@ class InventorySync
     {
         $results = [];
 
-        foreach ([Provider::SpinupWp, Provider::Forge, Provider::Hetzner, Provider::Vito, ...Dns::providers()] as $provider) {
+        // Hetzner comes after every panel, so a server that was read for the first time in this run is matched too.
+        foreach ([Provider::SpinupWp, Provider::Forge, Provider::Vito, Provider::Hetzner, ...Dns::providers()] as $provider) {
             $connection = Connection::for($provider);
 
             if (! $connection->isConfigured()) {
@@ -310,11 +311,17 @@ class InventorySync
     public function syncHetzner(): string
     {
         $matched = 0;
+        $found = HetznerClient::make()->servers();
 
-        foreach (HetznerClient::make()->servers() as $data) {
+        // What was matched earlier only counts while the machine is still in a connected project.
+        Server::query()->where('is_demo', false)->whereNotNull('hetzner_id')->whereNotIn('hetzner_id', array_column($found, 'id'))
+            ->update(['hetzner_id' => null, 'hetzner_project' => null]);
+
+        foreach ($found as $data) {
             $matched += Server::query()
                 ->where('ip_address', $data['public_net']['ipv4']['ip'] ?? null)
                 ->update([
+                    'hosted_at_hetzner' => true,
                     'hetzner_id' => $data['id'],
                     'hetzner_project' => $data['project']['id'],
                     'ipv6_network' => $data['public_net']['ipv6']['ip'] ?? null,
@@ -323,9 +330,28 @@ class InventorySync
                 ]);
         }
 
-        $unmatched = Server::query()->whereNull('hetzner_id')->count();
+        // A machine that is in no connected project can still be at Hetzner, in a project whose token is missing.
+        // The name its address resolves to tells: Hetzner's addresses resolve to names under your-server.de.
+        foreach (Server::query()->where('is_demo', false)->whereNull('hetzner_id')->get() as $server) {
+            $server->update(['hosted_at_hetzner' => preg_match('/\.(your-server\.de|hetzner\.(com|de|cloud))$/i', $this->reverseName($server->ip_address)) === 1]);
+        }
 
-        return "{$matched} servers matched by IP address.".($unmatched > 0 ? " {$unmatched} servers were not found in any connected Hetzner project." : '');
+        $elsewhere = Server::query()->where('is_demo', false)->whereNull('hetzner_id');
+        $otherProject = (clone $elsewhere)->where('hosted_at_hetzner', true)->pluck('name');
+        $notHetzner = (clone $elsewhere)->where('hosted_at_hetzner', false)->pluck('name');
+
+        return "{$matched} servers matched by IP address."
+            .($otherProject->isNotEmpty() ? " {$otherProject->count()} are at Hetzner in a project that is not connected ({$otherProject->implode(', ')}): add the token of that project in the settings." : '')
+            .($notHetzner->isNotEmpty() ? " {$notHetzner->count()} are not at Hetzner ({$notHetzner->implode(', ')})." : '');
+    }
+
+    /**
+     * The name an IP address resolves to, or the address itself when it has none.
+     */
+    protected function reverseName(string $ipAddress): string
+    {
+        // Tests do not ask a name server.
+        return app()->runningUnitTests() ? $ipAddress : (string) rescue(fn () => gethostbyaddr($ipAddress), $ipAddress, report: false);
     }
 
     public function syncVito(): string

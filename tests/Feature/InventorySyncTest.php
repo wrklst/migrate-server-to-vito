@@ -7,6 +7,7 @@ use App\Models\DnsRecord;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
+use App\Services\InventorySync;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 
@@ -231,4 +232,37 @@ test('syncing is refused while demo data is loaded', function () {
     $this->post(route('inventory.sync'))->assertSessionHas('error');
 
     Http::assertNothingSent();
+});
+
+test('a server at hetzner in a project that is not connected is told apart from one that is not at hetzner', function () {
+    Http::fake(['api.hetzner.cloud/*' => Http::response(['servers' => [
+        ['id' => 900, 'name' => 'known', 'public_net' => ['ipv4' => ['ip' => '203.0.113.10']]],
+    ], 'meta' => ['pagination' => ['next_page' => null]]])]);
+
+    $known = Server::factory()->create(['name' => 'known', 'ip_address' => '203.0.113.10']);
+    $otherProject = Server::factory()->create(['name' => 'other-project', 'ip_address' => '203.0.113.11']);
+    $elsewhere = Server::factory()->create(['name' => 'elsewhere', 'ip_address' => '203.0.113.12']);
+    // Matched once, but the machine has left the connected projects since.
+    $left = Server::factory()->create(['name' => 'left', 'ip_address' => '203.0.113.13', 'hetzner_id' => 555, 'hetzner_project' => 'p1']);
+
+    $sync = new class extends InventorySync
+    {
+        protected function reverseName(string $ipAddress): string
+        {
+            return match ($ipAddress) {
+                '203.0.113.11', '203.0.113.13' => 'static.11.113.0.203.clients.your-server.de',
+                default => '12.113.0.203.bc.googleusercontent.com',
+            };
+        }
+    };
+
+    $message = $sync->syncHetzner();
+
+    expect($known->refresh())->hetzner_id->toBe(900)->hosted_at_hetzner->toBeTrue()
+        ->and($otherProject->refresh())->hetzner_id->toBeNull()->hosted_at_hetzner->toBeTrue()
+        ->and($elsewhere->refresh())->hetzner_id->toBeNull()->hosted_at_hetzner->toBeFalse()
+        ->and($left->refresh())->hetzner_id->toBeNull()->hosted_at_hetzner->toBeTrue()
+        ->and($message)->toContain('2 are at Hetzner in a project that is not connected (other-project, left)')->toContain('1 are not at Hetzner (elsewhere)');
+
+    $this->get(route('dashboard'))->assertOk()->assertSee('Hetzner project not connected')->assertSee('Not at Hetzner');
 });

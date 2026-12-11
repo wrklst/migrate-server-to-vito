@@ -19,7 +19,8 @@ Notes:
 - **Forge never deletes.** Deleting a server in Forge destroys the machine at the provider, so the tool only
   archives servers there.
 - **Hetzner tokens cover one project.** Servers are matched by IP address. A server that is in no connected project
-  cannot be snapshotted or rebuilt from here; the tool says so and leaves the step to you.
+  cannot be snapshotted or rebuilt from here. The dashboard tells two cases apart: "Hetzner project not connected"
+  (the address belongs to Hetzner, so a token is missing) and "Not at Hetzner".
 - **DNS providers are optional**, and both can be connected at once. Without the provider of a zone the tool cannot
   repoint its records or check that nothing points at a server any more. The [offline strategy](strategies.md) was
   made for sites whose DNS you cannot change.

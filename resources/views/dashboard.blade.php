@@ -108,8 +108,12 @@
                                 </p>
                             </div>
                             <x-badge :color="$server->panel->color()">{{ $server->panel->label() }}</x-badge>
-                            @if (! $server->hetzner_id)
-                                <x-badge color="red" title="No server with this IP address was found in the connected Hetzner project.">Not in Hetzner</x-badge>
+                            @if (! $server->hetzner_id && $server->hosted_at_hetzner)
+                                <x-badge color="amber" title="The machine is at Hetzner, but in a project that is not connected. Add the token of that project in the settings, then sync; until then it cannot be snapshotted or rebuilt from here.">Hetzner project not connected</x-badge>
+                            @elseif (! $server->hetzner_id && $server->hosted_at_hetzner === false)
+                                <x-badge color="red" title="The address of this machine does not belong to Hetzner, so it cannot be snapshotted or rebuilt from here.">Not at Hetzner</x-badge>
+                            @elseif (! $server->hetzner_id)
+                                <x-badge color="zinc" title="Connect Hetzner in the settings and sync to find the machine.">Hetzner not checked</x-badge>
                             @endif
                         </div>
 

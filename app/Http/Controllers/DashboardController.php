@@ -10,6 +10,7 @@ use App\Models\MigrationPlan;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\View\View;
 
 class DashboardController extends Controller
@@ -20,6 +21,8 @@ class DashboardController extends Controller
         $known = DnsRecord::query()->pluck('fqdn')->flip();
 
         return view('dashboard', [
+            'syncRunningSince' => Cache::get(InventoryController::RUNNING),
+            'syncResult' => Cache::get(InventoryController::RESULT),
             'connections' => collect(Provider::cases())->map(fn (Provider $provider) => Connection::for($provider)),
             'servers' => Server::query()
                 ->with(['sites' => fn ($query) => $query->orderBy('domain'), 'sites.targetServer', 'sites.originServer'])

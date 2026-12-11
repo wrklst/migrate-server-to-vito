@@ -8,6 +8,7 @@
         <title>{{ $title ? "{$title} · " : '' }}Vito Migrator</title>
         @fonts
         @vite(['resources/css/app.css', 'resources/js/app.js'])
+        @stack('head')
     </head>
     <body class="min-h-full font-sans text-stone-900 antialiased">
         <header class="sticky top-0 z-10 border-b border-stone-200 bg-white/90 backdrop-blur">

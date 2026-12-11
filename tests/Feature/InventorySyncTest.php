@@ -2,12 +2,14 @@
 
 use App\Enums\Panel;
 use App\Enums\Provider;
+use App\Http\Controllers\InventoryController;
 use App\Models\Connection;
 use App\Models\DnsRecord;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\InventorySync;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 
@@ -47,7 +49,8 @@ test('syncing reads servers, sites and dns records and matches them by ip addres
         ]),
     ]);
 
-    $this->post(route('inventory.sync'))->assertSessionHas('success');
+    $this->post(route('inventory.sync'))->assertRedirect(route('dashboard'));
+    expect(Cache::get(InventoryController::RESULT))->ok->toBeTrue()->and(Cache::has(InventoryController::RUNNING))->toBeFalse();
 
     $server = Server::query()->sole();
     $site = Site::query()->sole();
@@ -117,7 +120,8 @@ test('forge servers and sites of every organization are read', function () {
     $orphan = Site::factory()->on($archived)->create(['domain' => 'gone.example']);
     SetupItem::query()->create(['server_id' => $archived->id, 'site_id' => $orphan->id, 'key' => 'git', 'support' => 'unsupported']);
 
-    $this->post(route('inventory.sync'))->assertSessionHas('success');
+    $this->post(route('inventory.sync'))->assertRedirect(route('dashboard'));
+    expect(Cache::get(InventoryController::RESULT))->ok->toBeTrue()->and(Cache::has(InventoryController::RUNNING))->toBeFalse();
 
     // Only the live server is left; archived ones are not read and no longer known.
     expect(Server::query()->sole())
@@ -265,4 +269,35 @@ test('a server at hetzner in a project that is not connected is told apart from 
         ->and($message)->toContain('2 are at Hetzner in a project that is not connected (other-project, left)')->toContain('1 are not at Hetzner (elsewhere)');
 
     $this->get(route('dashboard'))->assertOk()->assertSee('Hetzner project not connected')->assertSee('Not at Hetzner');
+});
+
+test('the sync answers at once and the dashboard tells while it runs and what came of it', function () {
+    Http::fake(['*' => Http::response(['data' => [], 'servers' => [], 'Items' => [], 'meta' => ['pagination' => ['next_page' => null]], 'pagination' => ['next' => null]])]);
+
+    // While it runs: no second run is started, and the dashboard says so and looks again by itself.
+    Cache::put(InventoryController::RUNNING, now()->subMinute()->toIso8601String(), now()->addMinutes(20));
+
+    $this->post(route('inventory.sync'))->assertRedirect(route('dashboard'));
+    Http::assertNothingSent();
+
+    $this->get(route('dashboard'))->assertOk()->assertSee('Syncing…')->assertSee('http-equiv="refresh"', false)->assertSee('changes nothing anywhere');
+
+    // Through: the result stays on the dashboard, whichever page asks for it and however often.
+    Cache::forget(InventoryController::RUNNING);
+    $this->post(route('inventory.sync'))->assertRedirect(route('dashboard'));
+
+    $this->get(route('dashboard'))->assertOk()->assertSee('Last sync')->assertSee('SpinupWP:')->assertDontSee('http-equiv="refresh"', false);
+});
+
+test('opening the address of the sync leads to the dashboard instead of an error', function () {
+    $this->get('/inventory/sync')->assertRedirect(route('dashboard'));
+});
+
+test('a sync that breaks down is reported and does not keep the next one from starting', function () {
+    $this->mock(InventorySync::class)->shouldReceive('sync')->andThrow(new RuntimeException('database is locked'));
+
+    $this->post(route('inventory.sync'))->assertRedirect(route('dashboard'));
+
+    expect(Cache::get(InventoryController::RESULT))->ok->toBeFalse()->summary->toContain('The sync stopped')
+        ->and(Cache::has(InventoryController::RUNNING))->toBeFalse();
 });

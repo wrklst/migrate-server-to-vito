@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Route;
 Route::get('/', DashboardController::class)->name('dashboard');
 
 Route::post('/inventory/sync', [InventoryController::class, 'sync'])->name('inventory.sync');
+Route::get('/inventory/sync', [InventoryController::class, 'show']);
 Route::post('/demo', [InventoryController::class, 'loadDemo'])->name('demo.store');
 Route::delete('/demo', [InventoryController::class, 'clearDemo'])->name('demo.destroy');
 

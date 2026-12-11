@@ -14,9 +14,26 @@
 
         <form method="POST" action="{{ route('inventory.sync') }}">
             @csrf
-            <x-button variant="{{ $servers->isEmpty() ? 'primary' : 'secondary' }}">Sync inventory</x-button>
+            <x-button variant="{{ $servers->isEmpty() ? 'primary' : 'secondary' }}" :disabled="(bool) $syncRunningSince">{{ $syncRunningSince ? 'Syncing…' : 'Sync inventory' }}</x-button>
         </form>
     </div>
+
+    @if ($syncRunningSince)
+        {{-- The sync runs after the page was answered; look again until it is through. --}}
+        @push('head')
+            <meta http-equiv="refresh" content="5">
+        @endpush
+        <div role="status" class="mt-4 rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
+            Reading servers, sites and DNS records from the connected providers since
+            {{ \Illuminate\Support\Carbon::parse($syncRunningSince)->diffForHumans(short: true) }}.
+            This takes a few minutes and changes nothing anywhere. The page refreshes until it is done.
+        </div>
+    @elseif ($syncResult)
+        <div role="{{ $syncResult['ok'] ? 'status' : 'alert' }}" @class(['mt-4 rounded-lg border px-4 py-3 text-sm', 'border-emerald-200 bg-emerald-50 text-emerald-900' => $syncResult['ok'], 'border-red-200 bg-red-50 text-red-900' => ! $syncResult['ok']])>
+            <p class="font-medium">Last sync {{ \Illuminate\Support\Carbon::parse($syncResult['finished_at'])->diffForHumans() }}</p>
+            <p class="mt-1 whitespace-pre-line">{{ $syncResult['summary'] }}</p>
+        </div>
+    @endif
 
     <section aria-labelledby="connections-heading" class="mt-6">
         <h2 id="connections-heading" class="sr-only">Connections</h2>

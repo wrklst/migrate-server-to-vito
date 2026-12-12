@@ -15,7 +15,8 @@ not:
   every site has a complete, checked backup taken after the sites went offline, and its settings were recorded.
 - **Forge servers are archived, never deleted.** Deleting in Forge destroys the machine at the provider.
 - **Hetzner protection** against deletion and rebuild is switched on at the end of every rebuild, whether it was on
-  before or not.
+  before or not. That also holds when Hetzner refuses the rebuild. Once the server is ready in Vito the tool looks
+  again, switches the protection back on if it is off, and says what it found.
 - **Rebuilt servers are hardened** before any site reaches them: ufw, fail2ban, SSH with keys only, no root login.
 - **Demo data blocks all API calls.**
 

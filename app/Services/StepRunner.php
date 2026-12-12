@@ -1193,11 +1193,14 @@ class StepRunner
             Sleep::for(5)->seconds();
         }
 
-        $response = $client->rebuild($server);
-
-        // A server never stays unprotected after this step, whether it was protected before or not.
-        Sleep::for(5)->seconds();
-        $client->action($server, 'change_protection', ['delete' => true, 'rebuild' => true]);
+        // A server never stays unprotected after this step, whether it was protected before or not, and whether
+        // Hetzner took the rebuild or refused it.
+        try {
+            $response = $client->rebuild($server);
+        } finally {
+            Sleep::for(5)->seconds();
+            retry(5, fn () => $client->action($server, 'change_protection', ['delete' => true, 'rebuild' => true]), 3000);
+        }
 
         rescue(fn () => $client->rename($server, Str::slug($server->name)));
 
@@ -1313,6 +1316,33 @@ class StepRunner
             throw new RuntimeException('The server is ready in Vito, but the SSH key of this machine could not be deployed for the Vito user. Deploy it in Vito and run this step again; the SSH hardening needs it.');
         }
 
-        return "The server is ready in Vito.\n".$this->harden($server);
+        return "The server is ready in Vito.\n".$this->harden($server)."\n".$this->protect($server);
+    }
+
+    /**
+     * Make sure the server is protected against deletion and rebuild at Hetzner, and say what was found. The rebuild
+     * switches it back on itself; this looks again once the server is set up, because nothing may stay unlocked.
+     */
+    private function protect(Server $server): string
+    {
+        if ($server->hetzner_id === null) {
+            return '! This server is in no connected Hetzner project, so its delete and rebuild protection could not be checked. Switch it on at Hetzner.';
+        }
+
+        return rescue(function () use ($server) {
+            $client = HetznerClient::make();
+            $isOn = fn (): bool => ($protection = $client->server($server)['protection'] ?? []) && ($protection['delete'] ?? false) && ($protection['rebuild'] ?? false);
+
+            if ($isOn()) {
+                return 'Hetzner: protection against deletion and rebuild is on.';
+            }
+
+            retry(5, fn () => $client->action($server, 'change_protection', ['delete' => true, 'rebuild' => true]), 3000);
+            Sleep::for(3)->seconds();
+
+            return $isOn()
+                ? 'Hetzner: protection against deletion and rebuild was off and is switched on again.'
+                : '! Hetzner does not report the protection against deletion and rebuild as on. Switch it on at Hetzner.';
+        }, '! The protection against deletion and rebuild could not be checked at Hetzner. Look at the server there.', report: false);
     }
 }

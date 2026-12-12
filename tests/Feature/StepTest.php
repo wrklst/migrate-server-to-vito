@@ -577,3 +577,53 @@ test('the php version of vito servers can be set with the vito connection', func
 
     expect(VitoServices::phpVersion())->toBe('8.5');
 });
+
+test('a server that is ready in vito is checked for its protection at hetzner, and gets it back when it is off', function (array $before, string $says, bool $switched) {
+    Sleep::fake();
+    $protection = $before;
+    Http::fake([
+        'vito.test/*' => Http::sequence()->push(['status' => 'ready'])->push(['id' => 1]),
+        'api.hetzner.cloud/v1/servers/501/actions/change_protection' => function () use (&$protection) {
+            $protection = ['delete' => true, 'rebuild' => true];
+
+            return Http::response(['action' => ['id' => 1]]);
+        },
+        'api.hetzner.cloud/v1/servers/501' => function () use (&$protection) {
+            return Http::response(['server' => ['id' => 501, 'protection' => $protection]]);
+        },
+    ]);
+    Process::fake(['*' => Process::result('password=no root=no fail2ban=active ufw=active')]);
+
+    finish(StepType::BackupConfig, StepType::VerifyEmpty, StepType::Snapshot, StepType::RemoveFromPanel, StepType::RebuildServer, StepType::AuthorizeKey, StepType::AddToVito);
+    $this->a->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+
+    $this->post(route('steps.run', $step = step(StepType::WaitVitoReady, $this->a)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain($says);
+
+    $sent = fn ($request) => str_ends_with($request->url(), '/servers/501/actions/change_protection') && $request['rebuild'] === true && $request['delete'] === true;
+    $switched ? Http::assertSent($sent) : Http::assertNotSent($sent);
+})->with([
+    'on' => [['delete' => true, 'rebuild' => true], 'protection against deletion and rebuild is on', false],
+    'off' => [['delete' => false, 'rebuild' => false], 'was off and is switched on again', true],
+    'half' => [['delete' => true, 'rebuild' => false], 'was off and is switched on again', true],
+]);
+
+test('a server whose rebuild hetzner refuses does not stay without protection', function () {
+    Sleep::fake();
+    Http::fake([
+        'api.hetzner.cloud/v1/servers/501/actions/rebuild' => Http::response(['error' => ['code' => 'locked', 'message' => 'server is locked']], 423),
+        'api.hetzner.cloud/v1/servers/501' => Http::response(['server' => ['id' => 501, 'protection' => ['delete' => true, 'rebuild' => true]]]),
+        'api.hetzner.cloud/*' => Http::response(['action' => ['id' => 1]]),
+    ]);
+    finish(StepType::BackupConfig, StepType::VerifyEmpty, StepType::Snapshot, StepType::RemoveFromPanel);
+    $this->site->update(['current_server_id' => $this->b->id]);
+
+    $this->post(route('steps.run', $step = step(StepType::RebuildServer, $this->a)), ['confirmation' => 'a']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed);
+
+    $calls = Http::recorded(fn ($request) => str_ends_with($request->url(), '/servers/501/actions/change_protection'))->map(fn ($pair) => $pair[0]['rebuild'])->values()->all();
+
+    expect($calls)->toBe([false, true]);
+});

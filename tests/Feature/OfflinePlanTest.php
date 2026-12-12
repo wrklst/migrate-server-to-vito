@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Sleep;
+use Illuminate\Support\Str;
 
 beforeEach(function () {
     Connection::for(Provider::SpinupWp)->fill(['credentials' => ['token' => 's']])->save();
@@ -330,7 +331,7 @@ test('a site is restored from this machine with the database credentials of the 
         ->and($this->shop->refresh())->vito_id->toBe(9)->spinupwp_id->toBeNull()->current_server_id->toBe($this->server->id);
 
     Process::assertRan(fn ($process) => is_array($process->command) && str_contains(implode(' ', $process->command), 'cat > migrate-restore/shop.example/files.tar.gz') && str_contains(implode(' ', $process->command), 'vito@203.0.113.9'));
-    Process::assertRan(fn ($process) => collect(['rsync -a --delete $S/unpacked/files/ /home/shop/shop.example/', 'mysql shop', "'secretpw'", 'chown -R shop:shop /home/shop/shop.example', "grep -l 'Vito migrator'"])
+    Process::assertRan(fn ($process) => collect(['FILES_FROM=$S/unpacked/files', 'rsync -a --delete $FILES_FROM/ /home/shop/shop.example/', 'mysql shop', "'secretpw'", 'chown -R shop:shop /home/shop/shop.example', "grep -l 'Vito migrator'"])
         ->every(fn ($needle) => str_contains((string) $process->input, $needle)));
 });
 
@@ -583,7 +584,7 @@ test('an application is saved with its own database login and comes back with th
 
     expect($restore->refresh())->status->toBe(StepStatus::Done);
 
-    Process::assertRan(fn ($process) => collect(['gunzip -c $S/db.sql.gz | mysql cti', "MYSQL_PWD='pw1' mysql -h 'localhost' -u 'cti_user' 'cti' -e 'SELECT 1'", 'cp /home/appuser/app.example/.git/config $S/git-config', 'cp $S/git-config /home/appuser/app.example/.git/config'])
+    Process::assertRan(fn ($process) => collect(['gunzip -c $DUMP | mysql cti', "MYSQL_PWD='pw1' mysql -h 'localhost' -u 'cti_user' 'cti' -e 'SELECT 1'", 'cp /home/appuser/app.example/.git/config $S/git-config', 'cp $S/git-config /home/appuser/app.example/.git/config'])
         ->every(fn ($needle) => str_contains((string) $process->input, $needle))
         // The configuration of the application is left alone.
         && ! str_contains((string) $process->input, 'sed -i'));
@@ -676,3 +677,271 @@ test('a site user that logs in with a password or a key spinupwp does not know i
     'password login' => [['user_auth' => 'password', 'ssh_keys' => []], [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY x']], 'logs in with a password'],
     'key unknown to the team' => [['user_auth' => 'publickey', 'ssh_keys' => []], [['id' => 3, 'name' => 'Somebody else', 'publickey' => 'ssh-ed25519 AAAAOTHER x']], 'is not among the SSH keys of the SpinupWP team'],
 ]);
+
+/**
+ * The same server and sites, planned with a Hetzner volume to park the sites on.
+ */
+function volumePlan(Server $server): void
+{
+    (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$server]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+}
+
+/**
+ * What Hetzner answers, with the volume attached to the given server or to none.
+ */
+function hetznerWithVolume(?int &$attachedTo): array
+{
+    return [
+        'api.hetzner.cloud/v1/volumes/77*' => function () use (&$attachedTo) {
+            return Http::response(['volume' => ['id' => 77, 'server' => $attachedTo, 'linux_device' => '/dev/disk/by-id/scsi-0HC_Volume_77'], 'action' => ['id' => 1]]);
+        },
+        'api.hetzner.cloud/v1/volumes' => Http::response(['volume' => ['id' => 77, 'server' => null], 'action' => ['id' => 1]]),
+        'api.hetzner.cloud/v1/ssh_keys*' => Http::response(['ssh_keys' => [], 'ssh_key' => ['id' => 5]]),
+        'api.hetzner.cloud/*' => Http::response(['server' => ['id' => 501, 'datacenter' => ['location' => ['name' => 'fsn1']], 'protection' => ['rebuild' => true]], 'action' => ['id' => 1], 'root_password' => 'pw']),
+    ];
+}
+
+test('with a volume the sites are copied on the server itself and no step needs sudo or a download', function () {
+    volumePlan($this->server);
+
+    $types = MigrationStep::query()->orderBy('position')->get()->map(fn (MigrationStep $step) => $step->type->value)->all();
+
+    expect($types)->toBe([
+        'capture_setup', 'backup_site',
+        'capture_setup', 'backup_site',
+        'create_volume', 'take_offline', 'dump_databases', 'copy_to_volume', 'snapshot', 'remove_from_panel', 'rebuild_server', 'authorize_key', 'add_to_vito', 'wait_vito_ready', 'mount_volume',
+        'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+        'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+        'remove_volume',
+    ])->and(StepType::RemoveVolume->isDestructive())->toBeTrue();
+
+    $elsewhere = Server::factory()->create(['name' => 'elsewhere', 'hetzner_id' => null]);
+
+    expect(fn () => (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$elsewhere])))->toThrow(InvalidArgumentException::class, 'connected Hetzner project');
+});
+
+test('the volume is created next to the server, protected against deletion, and attached while the server keeps running', function () {
+    volumePlan($this->server);
+    savedBackup($this->shop, $this->server, final: false);
+    $attachedTo = null;
+    Http::fake(hetznerWithVolume($attachedTo));
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CreateVolume)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Waiting)->metaValue('volume_id')->toBe(77);
+    Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/volumes' && $request['location'] === 'fsn1' && $request['size'] >= 10 && $request['automount'] === false && $request['format'] === 'ext4');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/volumes/77/actions/change_protection') && $request['delete'] === true);
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/volumes/77/actions/attach') && $request['server'] === 501 && $request['automount'] === false);
+
+    $attachedTo = 501;
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('attached to solo, not mounted, and protected against deletion');
+});
+
+test('every site dumps its own database next to its files, and an incomplete dump stops the server', function () {
+    volumePlan($this->server);
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::CreateVolume, StepType::TakeOffline);
+    Process::fake(fn ($process) => str_contains((string) $process->command, 'blog@') ? Process::result('tables=12 created=9 ended=1 bytes=200') : Process::result('tables=12 created=12 ended=1 bytes=300'));
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::DumpDatabases)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('blog.example is incomplete: 9 of 12 tables');
+
+    Process::fake(fn () => Process::result('tables=12 created=12 ended=1 bytes=300'));
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('shop.example: 12 tables')
+        ->and($step->metaValue('dumps'))->toHaveKeys(['shop.example', 'blog.example']);
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'wp db export - --single-transaction') && str_contains((string) $process->input, '/sites/shop.example/vito-migrator-db.sql.gz') && str_contains((string) $process->input, 'umask 077'));
+});
+
+test('the rescue system copies sites and configuration to the volume and the result is checked against the disk', function () {
+    volumePlan($this->server);
+    $attachedTo = 501;
+    Http::fake(hetznerWithVolume($attachedTo));
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::TakeOffline);
+    offlineStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+    offlineStep(StepType::DumpDatabases)->fill(['status' => StepStatus::Done, 'meta' => ['dumps' => ['shop.example' => ['tables' => 12, 'bytes' => 300], 'blog.example' => ['tables' => 12, 'bytes' => 300]]]])->save();
+
+    $rescue = ['hostname' => 'booting', 'state' => 'running', 'log' => "SITE blog.example files=40 source=40 dump=300\n"];
+    Process::fake(function ($process) use (&$rescue) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('archive', 40));
+        }
+
+        return match (true) {
+            str_ends_with($command, ' hostname') => Process::result($rescue['hostname']),
+            str_contains($command, 'vito-copy.state') && str_contains($command, 'LOG') => Process::result("{$rescue['state']}\n---LOG---\n{$rescue['log']}"),
+            str_contains($command, 'tar -tzf') || (is_array($process->command) && $process->command[0] === 'tar') => Process::result("./etc/nginx/nginx.conf\n./sites/shop.example/certificate/privkey.pem\n"),
+            default => Process::result('started'),
+        };
+    });
+
+    $step = offlineStep(StepType::CopyToVolume);
+    $run = fn () => $this->post(route('steps.run', $step)) && $step->refresh();
+
+    // 1. Into the rescue system, with a clean shutdown and only the key of this machine.
+    $run();
+    expect($step)->status->toBe(StepStatus::Waiting)->output->toContain('booting into the Hetzner rescue system');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/actions/enable_rescue') && $request['ssh_keys'] === [5]);
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/servers/501/actions/reboot'));
+
+    // 2. Not there yet, then there: the copy starts and keeps running without this machine.
+    $run();
+    expect($step)->status->toBe(StepStatus::Waiting)->output->toContain('still booting');
+
+    $rescue['hostname'] = 'rescue';
+    $run();
+    expect($step)->status->toBe(StepStatus::Waiting)->output->toContain('copying the sites and the configuration');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'VOLUME=/dev/disk/by-id/scsi-0HC_Volume_77') && str_contains((string) $process->input, 'chmod 700 /mnt/volume')
+        && str_contains((string) $process->input, 'mount -o ro "$DISK" /mnt/old') && str_contains((string) $process->command, 'nohup'));
+
+    // 3. Still copying.
+    $run();
+    expect($step)->status->toBe(StepStatus::Waiting)->output->toContain('1 of 2 sites are on the volume');
+
+    // 4. Finished, but a dump on the volume is not the one the site wrote.
+    $rescue = ['hostname' => 'rescue', 'state' => 'done', 'log' => "SITE blog.example files=40 source=40 dump=300\nSITE shop.example files=120 source=120 dump=17\nCOPIED\n"];
+    $run();
+    expect($step)->status->toBe(StepStatus::Failed)->output->toContain('database dump of shop.example on the volume has 17 bytes');
+
+    // 5. Everything matches: the configuration archive comes to this machine and the server boots its own system again.
+    $rescue['log'] = "SITE blog.example files=40 source=40 dump=300\nSITE shop.example files=120 source=120 dump=300\nCOPIED\n";
+    $step->fill(['status' => StepStatus::Waiting, 'meta' => [...$step->meta, 'copy' => 'copying']])->save();
+    $run();
+
+    expect($step)->status->toBe(StepStatus::Done)->output->toContain('shop.example: 120 files, database with 12 tables')->toContain('checked against the disk of the server')
+        ->and($step->metaValue('copied'))->toHaveKeys(['shop.example', 'blog.example'])
+        ->and(is_file(ConfigBackup::path($this->server)))->toBeTrue();
+});
+
+test('with a volume a server is only wiped when the copy on it was checked and a second copy is on this machine', function () {
+    Sleep::fake();
+    volumePlan($this->server);
+    $attachedTo = null;
+    Http::fake(hetznerWithVolume($attachedTo));
+    configBackup($this->server);
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::TakeOffline, StepType::DumpDatabases, StepType::Snapshot, StepType::RemoveFromPanel);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->get()->each(fn ($step) => $step->fill(['meta' => ['probe' => ['ini' => [], 'pm' => 'dynamic', 'children' => 5, 'modules' => [], 'crontab' => '']]])->save());
+    offlineStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+
+    $rebuild = offlineStep(StepType::RebuildServer);
+    $run = fn () => $this->post(route('steps.run', $rebuild), ['confirmation' => 'solo']);
+
+    // The copy has to be through at all, and it has to hold every site.
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Finish "Copy sites and configuration to the volume');
+
+    offlineStep(StepType::CopyToVolume)->fill(['status' => StepStatus::Done, 'completed_at' => now(), 'meta' => ['copied' => ['shop.example' => ['files' => 120]]]])->save();
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('no checked copy on the volume')->toContain('blog.example')->not->toContain('shop.example');
+
+    offlineStep(StepType::CopyToVolume)->fill(['meta' => ['copied' => ['shop.example' => ['files' => 120], 'blog.example' => ['files' => 40]]]])->save();
+    $run();
+    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('no second copy on this machine');
+    Http::assertNotSent(fn ($request) => str_contains($request->url(), '/actions/rebuild'));
+
+    savedBackup($this->shop, $this->server, final: false);
+    savedBackup($this->blog, $this->server, final: false);
+    $run();
+
+    expect($rebuild->refresh())->status->toBe(StepStatus::Done);
+    Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/servers/501/actions/rebuild');
+});
+
+test('the volume is detached before the disk of the server is overwritten', function () {
+    Sleep::fake();
+    volumePlan($this->server);
+    $attached = 501;
+    Http::fake([
+        'api.hetzner.cloud/v1/volumes/77/actions/detach' => function () use (&$attached) {
+            $attached = null;
+
+            return Http::response(['action' => ['id' => 2]]);
+        },
+        'api.hetzner.cloud/v1/volumes/77' => function () use (&$attached) {
+            return Http::response(['volume' => ['id' => 77, 'server' => $attached]]);
+        },
+        'api.hetzner.cloud/*' => Http::response(['server' => ['protection' => ['rebuild' => false]], 'action' => ['id' => 1]]),
+    ]);
+    configBackup($this->server);
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::TakeOffline, StepType::DumpDatabases, StepType::Snapshot, StepType::RemoveFromPanel);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->get()->each(fn ($step) => $step->fill(['meta' => ['probe' => ['ini' => [], 'pm' => 'dynamic', 'children' => 5, 'modules' => [], 'crontab' => '']]])->save());
+    offlineStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+    offlineStep(StepType::CopyToVolume)->fill(['status' => StepStatus::Done, 'completed_at' => now(), 'meta' => ['copied' => ['shop.example' => ['files' => 120], 'blog.example' => ['files' => 40]]]])->save();
+    savedBackup($this->shop, $this->server, final: false);
+    savedBackup($this->blog, $this->server, final: false);
+
+    $this->post(route('steps.run', $rebuild = offlineStep(StepType::RebuildServer)), ['confirmation' => 'solo']);
+
+    expect($rebuild->refresh())->status->toBe(StepStatus::Done);
+
+    $order = collect(Http::recorded())->map(fn (array $pair) => Str::afterLast($pair[0]->url(), '/'))->filter(fn (string $action) => in_array($action, ['detach', 'rebuild'], true))->values()->all();
+
+    expect($order)->toBe(['detach', 'rebuild']);
+});
+
+test('a site is restored from the volume on the server, without anything travelling from this machine', function () {
+    volumePlan($this->server);
+    Http::fake(['vito.test/*' => Http::response(['data' => [['id' => 9, 'status' => 'ready']]])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'information_schema') ? Process::result('files=120 tables=12') : Process::result(''));
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3, 'spinupwp_id' => null]);
+    offlineStep(StepType::DumpDatabases)->fill(['status' => StepStatus::Done, 'meta' => ['dumps' => ['shop.example' => ['tables' => 12, 'bytes' => 300]]]])->save();
+    offlineStep(StepType::CopyToVolume)->fill(['status' => StepStatus::Done, 'meta' => ['copied' => ['shop.example' => ['files' => 120, 'source' => 120, 'dump' => 300]]]])->save();
+    offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'path' => '/home/shop/shop.example', 'user' => 'shop', 'database' => 'shop', 'database_user' => 'shop', 'database_password' => 'secretpw']])->save();
+
+    // Not before the volume is on the rebuilt server.
+    $this->post(route('steps.run', $step = offlineStep(StepType::RestoreSite, $this->shop)));
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Attach the volume to the rebuilt server first');
+
+    offlineStep(StepType::MountVolume)->fill(['status' => StepStatus::Done])->save();
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Restored 120 files and 12 database tables to /home/shop/shop.example from the volume')
+        ->and($this->shop->refresh()->vito_id)->toBe(9);
+
+    Process::assertRan(fn ($process) => collect(['FILES_FROM=/mnt/vito-migrator/sites/shop.example/files', 'DUMP=/mnt/vito-migrator/sites/shop.example/vito-migrator-db.sql.gz', 'rsync -a --delete $FILES_FROM/ /home/shop/shop.example/', 'gunzip -c $DUMP | mysql shop', "'secretpw'"])
+        ->every(fn ($needle) => str_contains((string) $process->input, $needle)));
+    Process::assertDidntRun(fn ($process) => str_contains(is_array($process->command) ? implode(' ', $process->command) : (string) $process->command, 'files.tar.gz'));
+});
+
+test('the volume is only deleted after every site was restored and looked at, and with the server name typed in', function () {
+    Sleep::fake();
+    volumePlan($this->server);
+    $attachedTo = null;
+    Http::fake(hetznerWithVolume($attachedTo));
+    Process::fake();
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40]);
+    offlineStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+
+    $step = offlineStep(StepType::RemoveVolume);
+
+    $this->post(route('steps.run', $step), ['confirmation' => 'solo']);
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('kept until every site was restored and looked at')->toContain('shop.example');
+    Http::assertNotSent(fn ($request) => $request->method() === 'DELETE');
+
+    offlineFinish(StepType::RestoreSite, StepType::VerifySite);
+
+    $this->post(route('steps.run', $step), ['confirmation' => 'wrong']);
+    expect($step->refresh())->status->toBe(StepStatus::Pending);
+
+    $this->post(route('steps.run', $step), ['confirmation' => 'solo']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('detached and deleted');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/volumes/77/actions/change_protection') && $request['delete'] === false);
+    Http::assertSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/volumes/77'));
+});
+
+test('a rehearsal that is a few hours old is kept instead of being downloaded again', function () {
+    savedBackup($this->shop, $this->server, final: false, takenAt: now()->subHours(2)->toIso8601String());
+    Process::fake();
+    offlineFinish(StepType::CaptureSetup);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::BackupSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('is on this machine already and was kept');
+    Process::assertNothingRan();
+});

@@ -21,7 +21,7 @@ class StorePlanRequest extends FormRequest
             'parking' => ['nullable', 'integer', Rule::exists('servers', 'id')->where('panel', Panel::Vito->value)],
             'order' => ['required', 'array'],
             'order.*' => ['required', 'integer', 'min:1', 'max:999'],
-            'servers' => ['required', 'array', $this->filled('parking') || $this->input('strategy') === PlanStrategy::Offline->value ? 'min:1' : 'min:2'],
+            'servers' => ['required', 'array', $this->filled('parking') || in_array($this->input('strategy'), [PlanStrategy::Offline->value, PlanStrategy::OfflineVolume->value], true) ? 'min:1' : 'min:2'],
             'servers.*' => ['integer', Rule::exists('servers', 'id')->whereIn('panel', array_column(Panel::sources(), 'value'))],
         ];
     }

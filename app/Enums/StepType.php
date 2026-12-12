@@ -27,6 +27,11 @@ enum StepType: string
     case FinalBackup = 'final_backup';
     case RestoreSite = 'restore_site';
     case SetupBackups = 'setup_backups';
+    case CreateVolume = 'create_volume';
+    case DumpDatabases = 'dump_databases';
+    case CopyToVolume = 'copy_to_volume';
+    case MountVolume = 'mount_volume';
+    case RemoveVolume = 'remove_volume';
 
     public function label(): string
     {
@@ -54,6 +59,11 @@ enum StepType: string
             self::FinalBackup => 'Save every site to this machine for the last time',
             self::RestoreSite => 'Restore files and database from this machine',
             self::SetupBackups => 'Set up the backups of the sites in Vito',
+            self::CreateVolume => 'Create a Hetzner volume and attach it to the server',
+            self::DumpDatabases => 'Dump the database of every site on the server',
+            self::CopyToVolume => 'Copy sites and configuration to the volume through the rescue system',
+            self::MountVolume => 'Attach the volume to the rebuilt server',
+            self::RemoveVolume => 'Delete the volume with the copy of the sites',
         };
     }
 
@@ -70,13 +80,13 @@ enum StepType: string
      */
     public function isDestructive(): bool
     {
-        return in_array($this, [self::RemoveOldSite, self::RemoveFromPanel, self::RebuildServer, self::TakeOffline], true);
+        return in_array($this, [self::RemoveOldSite, self::RemoveFromPanel, self::RebuildServer, self::TakeOffline, self::RemoveVolume], true);
     }
 
     public function provider(): ?Provider
     {
         return match ($this) {
-            self::Snapshot, self::RebuildServer, self::AuthorizeKey => Provider::Hetzner,
+            self::Snapshot, self::RebuildServer, self::AuthorizeKey, self::CreateVolume, self::CopyToVolume, self::MountVolume, self::RemoveVolume => Provider::Hetzner,
             self::VerifyMove => Provider::SpinupWp,
             self::AddToVito, self::WaitVitoReady => Provider::Vito,
             default => null,

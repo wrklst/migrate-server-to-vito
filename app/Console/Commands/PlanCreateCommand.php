@@ -14,7 +14,7 @@ use InvalidArgumentException;
 #[Signature('migrator:plan:create
     {servers* : The SpinupWP or Forge servers in the order they are recycled, by name or IP address}
     {--project= : Name or ID of the Vito project the rebuilt servers are added to}
-    {--strategy=in_place : in_place (every site returns to its machine), rotate (most sites move once) or offline (sites are saved to this machine, the server is rebuilt, the sites are restored; DNS stays untouched)}
+    {--strategy=in_place : in_place (every site returns to its machine), rotate (most sites move once), offline_volume (the server is rebuilt in place, its sites wait on a Hetzner volume; DNS stays untouched) or offline (the same with the sites waiting on this machine: sites are saved to this machine, the server is rebuilt, the sites are restored; DNS stays untouched)}
     {--parking= : A server already on Vito to park sites on; without it the first server is emptied onto the second}
     {--replace : Discard the existing plan and its progress}')]
 #[Description('Create the migration plan. Changes nothing on any server.')]
@@ -26,7 +26,7 @@ class PlanCreateCommand extends MigratorCommand
             throw new InvalidArgumentException('There is a plan already. Pass --replace to discard it together with its progress.');
         }
 
-        $strategy = PlanStrategy::tryFrom($this->option('strategy')) ?? throw new InvalidArgumentException('The strategy is in_place, rotate or offline.');
+        $strategy = PlanStrategy::tryFrom($this->option('strategy')) ?? throw new InvalidArgumentException('The strategy is in_place, rotate, offline or offline_volume.');
         $servers = collect($this->argument('servers'))->map(fn (string $reference) => $this->server($reference));
         $parking = $this->option('parking') ? $this->server($this->option('parking')) : null;
         $project = null;

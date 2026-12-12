@@ -21,7 +21,7 @@
 
             <fieldset>
                 <legend class="font-semibold">Where should the sites end up?</legend>
-                <div class="mt-3 grid gap-3 md:grid-cols-3">
+                <div class="mt-3 grid gap-3 md:grid-cols-2">
                     @foreach (\App\Enums\PlanStrategy::cases() as $strategy)
                         <label class="flex cursor-pointer gap-3 rounded-xl border border-stone-200 bg-white p-4 has-checked:border-stone-900 has-checked:bg-stone-100">
                             <input type="radio" name="strategy" value="{{ $strategy->value }}" class="mt-1 accent-stone-900" @checked(old('strategy', 'in_place') === $strategy->value)>

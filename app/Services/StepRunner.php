@@ -19,6 +19,7 @@ use App\Services\Clients\HetznerClient;
 use App\Services\Clients\SpinupWpClient;
 use App\Services\Clients\VitoClient;
 use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -64,6 +65,11 @@ class StepRunner
                 StepType::TakeOffline => $this->takeOffline($step),
                 StepType::FinalBackup => $this->finalBackup($step),
                 StepType::RestoreSite => $this->restoreSite($step),
+                StepType::CreateVolume => $this->createVolume($step),
+                StepType::DumpDatabases => $this->dumpDatabases($step),
+                StepType::CopyToVolume => $this->copyToVolume($step),
+                StepType::MountVolume => $this->mountVolume($step),
+                StepType::RemoveVolume => $this->removeVolume($step),
                 default => throw new StepBlocked('This step is done by hand. Mark it as done once you finished it.'),
             };
 
@@ -635,12 +641,29 @@ class StepRunner
         $offlineSince = $step->sibling(StepType::TakeOffline)?->completed_at
             ?? throw new StepBlocked("The sites of {$server->name} were not taken offline from here, so their backups cannot be trusted to be the last state.");
 
-        $missing = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
-            ->reject(fn (Site $site) => SiteBackup::isFinal($site, $server, $offlineSince))
-            ->pluck('domain');
+        $sites = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get();
 
-        if ($missing->isNotEmpty()) {
-            throw new StepBlocked("{$server->name} is not wiped: there is no complete backup taken after the sites went offline for ".$missing->implode(', ').'.');
+        if ($step->plan->strategy->usesVolume()) {
+            $copy = $step->sibling(StepType::CopyToVolume);
+            $copied = $copy?->status === StepStatus::Done ? ($copy->metaValue('copied') ?? []) : [];
+            $missing = $sites->reject(fn (Site $site) => isset($copied[$site->domain]))->pluck('domain');
+
+            if ($missing->isNotEmpty()) {
+                throw new StepBlocked("{$server->name} is not wiped: there is no checked copy on the volume, made after the sites went offline, for ".$missing->implode(', ').'.');
+            }
+
+            // The copy on the volume is the one the sites come back from. The rehearsal on this machine is the second one.
+            $unrehearsed = $sites->reject(fn (Site $site) => SiteBackup::manifest($site, $server) !== null)->pluck('domain');
+
+            if ($unrehearsed->isNotEmpty()) {
+                throw new StepBlocked("{$server->name} is not wiped: there is no second copy on this machine of ".$unrehearsed->implode(', ').'.');
+            }
+        } else {
+            $missing = $sites->reject(fn (Site $site) => SiteBackup::isFinal($site, $server, $offlineSince))->pluck('domain');
+
+            if ($missing->isNotEmpty()) {
+                throw new StepBlocked("{$server->name} is not wiped: there is no complete backup taken after the sites went offline for ".$missing->implode(', ').'.');
+            }
         }
 
         $unrecorded = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)
@@ -739,6 +762,13 @@ class StepRunner
      */
     private function backupSite(MigrationStep $step): string
     {
+        // A rehearsal that was taken a few hours ago, for an earlier plan, does not have to travel again.
+        $existing = SiteBackup::manifest($step->site, $step->sourceServer);
+
+        if ($existing !== null && Carbon::parse($existing['taken_at'])->gt(now()->subHours(12)) && SiteBackup::isIntact($step->site, $step->sourceServer)) {
+            return $this->describeBackup($existing)."\nThis backup from ".Carbon::parse($existing['taken_at'])->diffForHumans().' is on this machine already and was kept. Reopen and run the step again after 12 hours for a fresh one.';
+        }
+
         $manifest = app(SiteBackup::class)->take($step->site, $step->sourceServer, final: false, database: $this->captureOf($step)?->metaValue('database'));
 
         return $this->describeBackup($manifest)."\nThe sites will be offline at least this long for the last backup, plus the rebuild and the restore.";
@@ -826,16 +856,252 @@ class StepRunner
 
         $database = $created->metaValue('database', $user);
 
+        $volume = null;
+
+        if ($step->plan->strategy->usesVolume()) {
+            $server = $this->serverStep($step, StepType::CopyToVolume);
+            $copied = $server?->metaValue('copied')[$site->domain] ?? throw new StepBlocked("{$site->domain} was not copied to the volume.");
+
+            if ($this->serverStep($step, StepType::MountVolume)?->status !== StepStatus::Done) {
+                throw new StepBlocked('Attach the volume to the rebuilt server first.');
+            }
+
+            $volume = ['mount' => VolumeTransfer::MOUNT, 'files' => $copied['files'], 'tables' => $this->serverStep($step, StepType::DumpDatabases)?->metaValue('dumps')[$site->domain]['tables'] ?? 0];
+        }
+
         $restored = app(SiteBackup::class)->restore(
             $site, $step->sourceServer, $step->targetServer, $path, $user,
             $database, $created->metaValue('database_user', $database), (string) $created->metaValue('database_password'),
             keepGitConfig: (bool) $created->metaValue('git'),
+            volume: $volume,
         );
 
         // The site lives in Vito from here on; SpinupWP no longer knows it.
         $site->fill(['spinupwp_id' => null, 'vito_id' => $created->metaValue('remote_id')])->save();
 
-        return "Restored {$restored['files']} files and {$restored['tables']} database tables to {$path}; the database credentials of the new server are in the configuration of the site.";
+        return "Restored {$restored['files']} files and {$restored['tables']} database tables to {$path}".($volume ? ' from the volume' : '').'; the database credentials of the new server are in the configuration of the site.';
+    }
+
+    /**
+     * The step of the given type that belongs to the server of a site step, in the same plan.
+     */
+    private function serverStep(MigrationStep $step, StepType $type): ?MigrationStep
+    {
+        return MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', $type)->where('target_server_id', $step->target_server_id)->whereNull('site_id')->first();
+    }
+
+    private function volumeOf(MigrationStep $step): ?int
+    {
+        return $this->serverStep($step, StepType::CreateVolume)?->metaValue('volume_id');
+    }
+
+    /**
+     * Take the volume off the server and wait until Hetzner has done so.
+     */
+    private function detachVolume(HetznerClient $client, Server $server, int $volumeId): void
+    {
+        if (($client->volume($server, $volumeId)['server'] ?? null) === null) {
+            return;
+        }
+
+        $client->volumeAction($server, $volumeId, 'detach');
+
+        retry(20, fn () => ($client->volume($server, $volumeId)['server'] ?? null) === null ? true : throw new RuntimeException('Hetzner did not detach the volume.'), 3000);
+    }
+
+    /**
+     * Create the volume the sites are parked on, next to the server, and attach it. The server keeps running;
+     * a volume that is attached and not mounted changes nothing on it.
+     */
+    private function createVolume(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $client = HetznerClient::make();
+        $volumeId = $step->metaValue('volume_id');
+
+        if ($volumeId === null) {
+            $sites = Site::query()->where('current_server_id', $server->id)->get();
+            $measured = $sites->sum(fn (Site $site) => SiteBackup::manifest($site, $server)['files']['bytes'] ?? 0);
+            // Room for the sites as the rehearsal measured them, their dumps, the configuration and growth since.
+            $gigabytes = max(10, (int) ceil(max($measured, (int) $server->disk_used / 2) * 1.3 / 1024 ** 3) + 3);
+
+            $volume = $client->createVolume($server, 'vito-migrator-'.Str::slug($server->name), $gigabytes);
+            $volumeId = $volume['id'];
+            $step->mergeMeta(['volume_id' => $volumeId, 'gigabytes' => $gigabytes]);
+            $step->save();
+        }
+
+        $attachedTo = $client->volume($server, $volumeId)['server'] ?? null;
+
+        if ($attachedTo === null) {
+            if (! $step->metaValue('attaching')) {
+                $client->volumeAction($server, $volumeId, 'attach', ['server' => $server->hetzner_id, 'automount' => false]);
+                $step->mergeMeta(['attaching' => true]);
+                $step->save();
+            }
+
+            throw new StepNotReady("Hetzner is attaching volume #{$volumeId}. Check again in a moment.");
+        }
+
+        return "Volume #{$volumeId} with {$step->metaValue('gigabytes')} GB is attached to {$server->name}, not mounted, and protected against deletion. It is billed by Hetzner until the last step of this server deletes it.";
+    }
+
+    /**
+     * Every site writes the dump of its database next to its files, as its own user. A database cannot be read
+     * from a disk that is not running, which is all the rescue system sees.
+     */
+    private function dumpDatabases(MigrationStep $step): string
+    {
+        $server = $step->targetServer;
+        $transfer = app(VolumeTransfer::class);
+        $dumps = $step->metaValue('dumps') ?? [];
+        $lines = [];
+
+        foreach (Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get() as $site) {
+            if (! array_key_exists($site->domain, $dumps)) {
+                $dumps[$site->domain] = $transfer->dump($site, $server, $this->captureOf($step, $site)?->metaValue('database'));
+                $step->mergeMeta(['dumps' => $dumps]);
+                $step->save();
+            }
+
+            $lines[] = $dumps[$site->domain] === null
+                ? "{$site->domain}: no database on this server."
+                : "{$site->domain}: {$dumps[$site->domain]['tables']} tables, ".bytes($dumps[$site->domain]['bytes']).'.';
+        }
+
+        return implode("\n", [...$lines, 'The dumps lie next to the files of each site and are copied to the volume with them.']);
+    }
+
+    /**
+     * Boot the rescue system, let it copy the sites and the configuration to the volume, and check what arrived.
+     * Run again while it answers "in progress".
+     */
+    private function copyToVolume(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $client = HetznerClient::make();
+        $transfer = app(VolumeTransfer::class);
+        $volumeId = $this->volumeOf($step) ?? throw new StepBlocked('The volume was not created from here.');
+        $sites = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get();
+        $state = $step->metaValue('copy');
+
+        if ($state === null) {
+            $key = collect(['id_ed25519.pub', 'id_rsa.pub'])->map(fn (string $file) => ($_SERVER['HOME'] ?? getenv('HOME'))."/.ssh/{$file}")->first(fn (string $path) => is_file($path))
+                ?? throw new StepBlocked('This machine has no public SSH key in ~/.ssh.');
+
+            // A clean shutdown, not a reset: the disk is read afterwards.
+            $client->action($server, 'enable_rescue', ['type' => 'linux64', 'ssh_keys' => [$client->sshKeyId($server, (string) file_get_contents($key), 'vito-migrator')]]);
+            $client->action($server, 'reboot');
+            $step->mergeMeta(['copy' => 'booting']);
+            $step->save();
+
+            throw new StepNotReady('The server is booting into the Hetzner rescue system, which only the key of this machine can log in to. Check again in a minute.');
+        }
+
+        if ($state === 'booting') {
+            if (! $transfer->inRescue($server)) {
+                throw new StepNotReady('The rescue system is still booting. Check again in a minute.');
+            }
+
+            $transfer->startCopy($server, $sites, $volumeId);
+            $step->mergeMeta(['copy' => 'copying']);
+            $step->save();
+
+            throw new StepNotReady('The rescue system is copying the sites and the configuration to the volume. Check again in a few minutes.');
+        }
+
+        $progress = $transfer->copyState($server);
+
+        if ($progress['state'] === 'running') {
+            throw new StepNotReady('Still copying. '.count($progress['sites'])." of {$sites->count()} sites are on the volume. Check again in a few minutes.");
+        }
+
+        if ($progress['state'] !== 'done') {
+            // The next run starts the copy again; rsync continues where it stopped.
+            $step->mergeMeta(['copy' => 'booting']);
+            $step->save();
+
+            throw new RuntimeException('The copy to the volume did not finish: '.Str::limit(Str::afterLast("\n".$progress['log'], "\n"), 300));
+        }
+
+        $dumps = $this->serverStep($step, StepType::DumpDatabases)?->metaValue('dumps') ?? [];
+        $lines = [];
+
+        foreach ($sites as $site) {
+            $copied = $progress['sites'][$site->domain] ?? throw new RuntimeException("{$site->domain} was not copied to the volume.");
+            $dump = $dumps[$site->domain] ?? null;
+
+            if ($copied['files'] < $copied['source'] || $copied['files'] === 0) {
+                throw new RuntimeException("The volume holds {$copied['files']} files of {$site->domain}, the disk of the server {$copied['source']}.");
+            }
+
+            if ($dump !== null && $copied['dump'] !== $dump['bytes']) {
+                throw new RuntimeException("The database dump of {$site->domain} on the volume has {$copied['dump']} bytes, the one the site wrote {$dump['bytes']}.");
+            }
+
+            $lines[] = "{$site->domain}: ".number_format($copied['files']).' files'.($dump ? ", database with {$dump['tables']} tables" : ', no database').'.';
+        }
+
+        $transfer->downloadConfiguration($server);
+        $lines[] = ConfigBackup::verify($server);
+
+        $step->mergeMeta(['copy' => 'done', 'copied' => $progress['sites']]);
+        $step->save();
+
+        // Back to its own system, so the server is as it was, with its sites still offline, should the rebuild wait.
+        $client->action($server, 'reboot');
+
+        return implode("\n", [...$lines, 'Everything is on the volume and was checked against the disk of the server. The server is booting its own system again; the sites stay offline.']);
+    }
+
+    /**
+     * Attach the volume to the rebuilt server and mount it read-only, for root only.
+     */
+    private function mountVolume(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $client = HetznerClient::make();
+        $volumeId = $this->volumeOf($step) ?? throw new StepBlocked('The volume was not created from here.');
+
+        if (($client->volume($server, $volumeId)['server'] ?? null) === null) {
+            if (! $step->metaValue('attaching')) {
+                $client->volumeAction($server, $volumeId, 'attach', ['server' => $server->hetzner_id, 'automount' => false]);
+                $step->mergeMeta(['attaching' => true]);
+                $step->save();
+            }
+
+            throw new StepNotReady("Hetzner is attaching volume #{$volumeId}. Check again in a moment.");
+        }
+
+        app(VolumeTransfer::class)->mount($server, $volumeId);
+
+        return 'The volume is mounted on the rebuilt server at '.VolumeTransfer::MOUNT.', read-only and for root only.';
+    }
+
+    /**
+     * Delete the volume once every site was restored from it and looked at. After this the copy on this machine
+     * from the rehearsal and the Hetzner snapshot are what is left of the old server.
+     */
+    private function removeVolume(MigrationStep $step): string
+    {
+        $server = $this->hetznerServer($step);
+        $client = HetznerClient::make();
+        $volumeId = $this->volumeOf($step) ?? throw new StepBlocked('The volume was not created from here. Delete it in the Hetzner console and mark this step as done.');
+
+        $open = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('target_server_id', $server->id)
+            ->whereIn('type', [StepType::RestoreSite, StepType::VerifySite])->whereNot('status', StepStatus::Done)->with('site')->get();
+
+        if ($open->isNotEmpty()) {
+            throw new StepBlocked('The volume is kept until every site was restored and looked at. Open: '.$open->map(fn (MigrationStep $open) => $open->site->domain)->unique()->implode(', ').'.');
+        }
+
+        rescue(fn () => app(VolumeTransfer::class)->unmount($server), report: false);
+        $this->detachVolume($client, $server, $volumeId);
+        $client->volumeAction($server, $volumeId, 'change_protection', ['delete' => false]);
+        Sleep::for(3)->seconds();
+        $client->deleteVolume($server, $volumeId);
+
+        return "Volume #{$volumeId} was detached and deleted. It is no longer billed.";
     }
 
     private function snapshot(MigrationStep $step): string
@@ -902,6 +1168,11 @@ class StepRunner
 
         $client = HetznerClient::make();
         $protected = (bool) ($client->server($server)['protection']['rebuild'] ?? false);
+
+        // The volume with the copy of the sites is taken off the machine while its disk is overwritten.
+        if ($volumeId = $this->volumeOf($step)) {
+            $this->detachVolume($client, $server, $volumeId);
+        }
 
         // The typed confirmation of this step is the decision to wipe the server, so its protection is lifted
         // for the rebuild and put back right after.

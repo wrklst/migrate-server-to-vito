@@ -50,6 +50,39 @@ Where the backups are: `storage/app/private/site-backups/<server>-<ip>/<domain>/
 `manifest.json` and `setup.json`. Files stay a tar archive and are never unpacked locally: a Mac's file system does
 not tell upper from lower case, and it knows nothing about the owners on the server.
 
-How long sites are offline depends mostly on their size and on your connection, because the last backup comes down
+## Rebuild in place, data parked on a Hetzner volume (`offline_volume`)
+
+The same idea, but the copy the sites come back from never leaves the data centre. A volume is attached to the
+server, the Hetzner rescue system copies the sites and the configuration onto it, the server is rebuilt, and the
+sites are restored from the volume on the server itself. While the sites are offline nothing travels through your
+own connection, so the downtime is mostly the rebuild and the installation by Vito, whatever the size of the sites.
+
+It also needs **no sudo on the old server**: the rescue system is root on the server's disk, and it builds the
+configuration archive (with certificates and password files) that the other strategy needs a person with sudo for.
+
+Per server:
+
+1. **For every site, while everything runs**: record the settings and take the rehearsal backup to this machine, as
+   above. That backup stays as the second copy.
+2. **For the server**: create the volume and attach it (the server keeps running), take the sites offline (typed
+   confirmation), let every site dump its database next to its files, boot the rescue system and copy everything to
+   the volume, snapshot, removal from the panel, rebuild, preparation, adding to Vito, attach the volume again.
+3. **For every site**: create it in Vito, restore it from the volume, set it up, look at it, finish.
+4. **At the end**: delete the volume (typed confirmation), only possible once every site was restored and looked at.
+
+How the copy is kept private: the volume is only ever attached to this one server; what is on it belongs to root
+with no access for anybody else; the rescue system accepts the SSH key of the machine that runs the tool; the dumps
+are readable by their site user only; the volume is protected against deletion at Hetzner until the last step. It
+is not encrypted, like the disk of the server it sits next to.
+
+A server is only wiped when the copy on the volume was checked against the server's disk (number of files of every
+site, size of every dump), the configuration archive arrived on this machine, and the rehearsal backup of every
+site is on this machine as a second copy.
+
+The volume is billed by Hetzner from the step that creates it to the step that deletes it.
+
+## How long the local backup takes
+
+How long sites are offline with `offline` depends mostly on their size and on your connection, because the last backup comes down
 to your machine and goes up again. Small servers take about an hour; a server with 100 GB of sites takes many hours.
 The rehearsal gives you the real numbers for the download before anything goes offline.

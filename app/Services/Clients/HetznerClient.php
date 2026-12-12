@@ -113,6 +113,47 @@ class HetznerClient extends ApiClient
         return $this->forServer($server)->post("servers/{$server->hetzner_id}/actions/{$action}", $payload)->json() ?? [];
     }
 
+    /**
+     * Create a volume next to the server, formatted and protected against deletion, and not attached yet.
+     *
+     * @return array<string, mixed> The volume as Hetzner describes it.
+     */
+    public function createVolume(Server $server, string $name, int $gigabytes): array
+    {
+        $location = $this->server($server)['datacenter']['location']['name'] ?? throw new RuntimeException("Hetzner does not tell where {$server->name} is located.");
+
+        $volume = $this->forServer($server)
+            ->post('volumes', ['name' => $name, 'size' => $gigabytes, 'location' => $location, 'format' => 'ext4', 'automount' => false, 'labels' => ['managed-by' => 'vito-migrator']])
+            ->throw()->json('volume', []);
+
+        $this->forServer($server)->post("volumes/{$volume['id']}/actions/change_protection", ['delete' => true]);
+
+        return $volume;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function volume(Server $server, int $volumeId): array
+    {
+        return $this->forServer($server)->get("volumes/{$volumeId}")->throw()->json('volume', []);
+    }
+
+    /**
+     * Run an action on a volume: "attach", "detach" or "change_protection".
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function volumeAction(Server $server, int $volumeId, string $action, array $payload = []): void
+    {
+        $this->forServer($server)->post("volumes/{$volumeId}/actions/{$action}", $payload)->throw();
+    }
+
+    public function deleteVolume(Server $server, int $volumeId): void
+    {
+        $this->forServer($server)->delete("volumes/{$volumeId}")->throw();
+    }
+
     public function rename(Server $server, string $name): void
     {
         $this->forServer($server)->put("servers/{$server->hetzner_id}", ['name' => $name]);

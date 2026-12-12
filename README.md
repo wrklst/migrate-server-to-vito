@@ -21,8 +21,8 @@ runs.
 - **Setup audit**: page cache, Nginx rules, redirects, password protection, cron, Git deployment, workers, backups,
   PHP settings. Everything is either carried over, turned into a step for a person, or it **stops the migration**
   until somebody decided what to do about it.
-- **Plans** with three strategies: restore in place, rotate, or rebuild a server where it stands from a local
-  backup without touching DNS. See [Strategies](docs/strategies.md).
+- **Plans** with four strategies: restore in place, rotate, or rebuild a server where it stands without touching
+  DNS, from a backup on your machine or from a Hetzner volume next to the server. See [Strategies](docs/strategies.md).
 - **Steps** that call the provider APIs, with a typed confirmation for everything that destroys data or takes
   sites offline. See [Steps](docs/steps.md).
 - **The same functions as commands** (`php artisan migrator:*`, JSON output), so an AI assistant can operate it.

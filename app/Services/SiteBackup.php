@@ -44,12 +44,23 @@ class SiteBackup
     public static function isFinal(Site $site, Server $server, ?Carbon $offlineSince): bool
     {
         $manifest = self::manifest($site, $server);
-        $directory = self::directory($site, $server);
 
         return $manifest !== null
             && ($manifest['final'] ?? false)
             && $offlineSince !== null
             && Carbon::parse($manifest['taken_at'])->gte($offlineSince)
+            && self::isIntact($site, $server);
+    }
+
+    /**
+     * Whether the archives on this machine are still what the manifest describes.
+     */
+    public static function isIntact(Site $site, Server $server): bool
+    {
+        $manifest = self::manifest($site, $server);
+        $directory = self::directory($site, $server);
+
+        return $manifest !== null
             && is_file("{$directory}/files.tar.gz") && filesize("{$directory}/files.tar.gz") === ($manifest['files']['archive_bytes'] ?? -1)
             && (! ($manifest['database']['saved'] ?? false) || (is_file("{$directory}/db.sql.gz") && filesize("{$directory}/db.sql.gz") === ($manifest['database']['archive_bytes'] ?? -1)));
     }
@@ -140,23 +151,35 @@ class SiteBackup
      *
      * @param  string  $databaseUser  The user the site logs in to its database with.
      * @param  bool  $keepGitConfig  Vito cloned the site from its repository: its own remote and deploy key stay in place.
+     * @param  array{mount: string, files: int, tables: int}|null  $volume  Restore from a volume mounted on the server instead of from this machine.
      * @return array{files: int, tables: int}
      */
-    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false): array
+    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null): array
     {
         set_time_limit(0);
 
-        $manifest = self::manifest($site, $origin) ?? throw new StepBlocked("There is no backup of {$site->domain} on this machine.");
+        // The copy comes either from this machine or from a volume that is mounted on the server. What it holds is
+        // described the same way for both.
+        $manifest = $volume !== null
+            ? ['remote_path' => '/files', 'files' => ['count' => $volume['files']], 'database' => ['saved' => $volume['tables'] > 0, 'tables' => $volume['tables']]]
+            : (self::manifest($site, $origin) ?? throw new StepBlocked("There is no backup of {$site->domain} on this machine."));
         $directory = self::directory($site, $origin);
         $ssh = $this->sshCommand($target, TransferScript::loginUser(Panel::Vito));
         $stage = 'migrate-restore/'.$site->domain;
         $folder = basename($manifest['remote_path']);
 
-        $this->upload("{$ssh} ".escapeshellarg("rm -rf {$stage} && mkdir -p {$stage} && cat > {$stage}/files.tar.gz"), "{$directory}/files.tar.gz");
+        if ($volume === null) {
+            $this->upload("{$ssh} ".escapeshellarg("rm -rf {$stage} && mkdir -p {$stage} && cat > {$stage}/files.tar.gz"), "{$directory}/files.tar.gz");
 
-        if ($manifest['database']['saved']) {
-            $this->upload("{$ssh} ".escapeshellarg("cat > {$stage}/db.sql.gz"), "{$directory}/db.sql.gz");
+            if ($manifest['database']['saved']) {
+                $this->upload("{$ssh} ".escapeshellarg("cat > {$stage}/db.sql.gz"), "{$directory}/db.sql.gz");
+            }
         }
+
+        // From this machine the files arrive as an archive that is unpacked first; on a volume they lie ready.
+        $unpack = $volume === null
+            ? "mkdir -p \$S/unpacked && tar -xzf \$S/files.tar.gz -C \$S/unpacked\nFILES_FROM=\$S/unpacked/{$folder}\nDUMP=\$S/db.sql.gz"
+            : "mkdir -p \$S\nFILES_FROM={$volume['mount']}/sites/{$site->domain}/files\nDUMP={$volume['mount']}/sites/{$site->domain}/".VolumeTransfer::DUMP."\n[ -d \$FILES_FROM ]";
 
         // WordPress gets the credentials of its new database written into wp-config.php. Any other application keeps
         // its configuration untouched: its database is created again with the name, user and password it had.
@@ -173,14 +196,16 @@ class SiteBackup
         $script = <<<BASH
         set -euo pipefail
         S=\$(eval echo ~\${SUDO_USER:-\$USER})/{$stage}
-        mkdir -p \$S/unpacked && tar -xzf \$S/files.tar.gz -C \$S/unpacked
+        {$unpack}
         {$saveGit}
-        rsync -a --delete \$S/unpacked/{$folder}/ {$path}/
+        rsync -a --delete \$FILES_FROM/ {$path}/
         {$restoreGit}
         FILES=\$(find {$path} ! -type d | wc -l | tr -d ' ')
         # The note that kept the site offline for the move does not come along.
         find {$path} -maxdepth 3 -name .maintenance -exec grep -l 'Vito migrator' {} + 2>/dev/null | xargs -r rm -f
-        if [ -f \$S/db.sql.gz ]; then gunzip -c \$S/db.sql.gz | mysql {$database}; fi
+        if [ -f \$DUMP ]; then gunzip -c \$DUMP | mysql {$database}; fi
+        # The dump a site made for the copy lay next to its files, not among them; should it be there, it goes.
+        rm -f {$path}/vito-migrator-db.sql.gz
         {$credentials}
         chown -R {$user}:{$user} {$path}
         rm -rf \$S
@@ -266,7 +291,7 @@ class SiteBackup
      *
      * @param  array{user: string, password: string, host: string}  $credentials
      */
-    private static function mysql(string $command, array $credentials): string
+    public static function mysql(string $command, array $credentials): string
     {
         [$host, $port] = array_pad(explode(':', $credentials['host'] ?: 'localhost'), 2, null);
 

@@ -158,6 +158,10 @@ class PlanBuilder
             throw new InvalidArgumentException('Rebuilding in place from a local backup is only built for servers managed by SpinupWP.');
         }
 
+        if ($strategy->usesVolume() && ($unknown = $servers->whereNull('hetzner_id'))->isNotEmpty()) {
+            throw new InvalidArgumentException('A volume can only be attached to servers in a connected Hetzner project. Not found there: '.$unknown->pluck('name')->implode(', ').'.');
+        }
+
         $this->steps = [];
         $this->round = 0;
         $this->panel = $servers->mapWithKeys(fn (Server $server) => [$server->id => $server->panel])->all();
@@ -180,7 +184,21 @@ class PlanBuilder
                 $this->addGroup("{$site->domain}: record its settings and rehearse the backup", [StepType::CaptureSetup, StepType::BackupSite], $attributes($site, Panel::SpinupWp));
             }
 
-            $this->addGroup("Take {$server->name} offline and rebuild it as a Vito server", [
+            // With a volume the last copy is made on the server itself, by the rescue system, which also reads the
+            // configuration. Without it the copy comes down to this machine, and the configuration needs sudo.
+            $this->addGroup("Take {$server->name} offline and rebuild it as a Vito server", $strategy->usesVolume() ? [
+                StepType::CreateVolume,
+                StepType::TakeOffline,
+                StepType::DumpDatabases,
+                StepType::CopyToVolume,
+                StepType::Snapshot,
+                StepType::RemoveFromPanel,
+                StepType::RebuildServer,
+                StepType::AuthorizeKey,
+                StepType::AddToVito,
+                StepType::WaitVitoReady,
+                StepType::MountVolume,
+            ] : [
                 StepType::BackupConfig,
                 StepType::TakeOffline,
                 StepType::FinalBackup,
@@ -205,6 +223,10 @@ class PlanBuilder
                     StepType::VerifySite,
                     StepType::EnableSsl,
                 ], $attributes($site, Panel::Vito));
+            }
+
+            if ($strategy->usesVolume()) {
+                $this->addGroup("Remove the volume of {$server->name}", [StepType::RemoveVolume], ['source_server_id' => $server->id, 'target_server_id' => $server->id, 'source_panel' => Panel::SpinupWp, 'target_panel' => Panel::Vito]);
             }
         }
 

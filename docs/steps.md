@@ -42,6 +42,16 @@ or site typed in.
 | Restore files and database from this machine | automatic | Waits for Vito to finish creating the site, uploads the archives, puts them in place, checks the numbers. |
 | Set up the backups of the sites in Vito | by hand | The last step of a plan: lists every site that had scheduled backups with its old schedule. Vito has no API for backups. |
 
+## Parking the sites on a Hetzner volume (`offline_volume`)
+
+| Step | How | What it does |
+| --- | --- | --- |
+| Create a Hetzner volume and attach it to the server | automatic | Sized from what the rehearsal measured, in the location of the server, formatted, protected against deletion. Attached but not mounted; the server keeps running. |
+| Dump the database of every site on the server | automatic | Every site writes its dump next to its files as its own user. Checked for all tables and a complete end. |
+| Copy sites and configuration to the volume through the rescue system | automatic | Boots the rescue system with a clean shutdown, copies `/sites` and `/etc`, builds the configuration archive, checks the copy against the disk, fetches the archive, boots the server's own system again. Run it again while it answers "in progress". |
+| Attach the volume to the rebuilt server | automatic | Mounted read-only, for root only. |
+| ⚠ Delete the volume with the copy of the sites | automatic | Refuses until every site was restored and looked at. |
+
 ## When a step does not finish
 
 - **"Stopped: …"** means the tool refuses because something would be lost. Do not tick the step off; decide about

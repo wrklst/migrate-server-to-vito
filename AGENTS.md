@@ -88,7 +88,8 @@ is part of the public repository. The documentation in `docs/` describes every s
 What holds for every installation:
 
 - **Strategies**: `in_place` and `rotate` move sites between servers and switch DNS; `offline` rebuilds a SpinupWP
-  server where it stands and restores its sites from a backup on this machine, without touching DNS. See
+  server where it stands and restores its sites from a backup on this machine, without touching DNS;
+  `offline_volume` does the same with the copy on a Hetzner volume, copied by the rescue system, needing no sudo. See
   `docs/strategies.md`.
 - **Order inside a block is enforced.** `migrator:plan --next` lists what can be worked on. A step that answers
   "waiting" (snapshot, Vito installation, last backup, restore) is run again until it is done; do not sleep long.

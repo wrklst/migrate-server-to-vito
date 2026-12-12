@@ -697,7 +697,7 @@ function hetznerWithVolume(?int &$attachedTo): array
         },
         'api.hetzner.cloud/v1/volumes' => Http::response(['volume' => ['id' => 77, 'server' => null], 'action' => ['id' => 1]]),
         'api.hetzner.cloud/v1/ssh_keys*' => Http::response(['ssh_keys' => [], 'ssh_key' => ['id' => 5]]),
-        'api.hetzner.cloud/*' => Http::response(['server' => ['id' => 501, 'datacenter' => ['location' => ['name' => 'fsn1']], 'protection' => ['rebuild' => true]], 'action' => ['id' => 1], 'root_password' => 'pw']),
+        'api.hetzner.cloud/*' => Http::response(['server' => ['id' => 501, 'location' => ['name' => 'fsn1'], 'protection' => ['rebuild' => true]], 'action' => ['id' => 1], 'root_password' => 'pw']),
     ];
 }
 

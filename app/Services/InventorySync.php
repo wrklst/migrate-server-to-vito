@@ -326,7 +326,7 @@ class InventorySync
                     'hetzner_project' => $data['project']['id'],
                     'ipv6_network' => $data['public_net']['ipv6']['ip'] ?? null,
                     'size' => $data['server_type']['name'] ?? null,
-                    'region' => $data['datacenter']['location']['name'] ?? null,
+                    'region' => $data['location']['name'] ?? $data['datacenter']['location']['name'] ?? null,
                 ]);
         }
 

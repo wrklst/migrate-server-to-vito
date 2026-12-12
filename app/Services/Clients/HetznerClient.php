@@ -120,7 +120,9 @@ class HetznerClient extends ApiClient
      */
     public function createVolume(Server $server, string $name, int $gigabytes): array
     {
-        $location = $this->server($server)['datacenter']['location']['name'] ?? throw new RuntimeException("Hetzner does not tell where {$server->name} is located.");
+        // Hetzner reports the location with the server itself; older answers had it inside "datacenter".
+        $data = $this->server($server);
+        $location = $data['location']['name'] ?? $data['datacenter']['location']['name'] ?? throw new RuntimeException("Hetzner does not tell where {$server->name} is located.");
 
         $volume = $this->forServer($server)
             ->post('volumes', ['name' => $name, 'size' => $gigabytes, 'location' => $location, 'format' => 'ext4', 'automount' => false, 'labels' => ['managed-by' => 'vito-migrator']])

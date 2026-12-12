@@ -10,6 +10,7 @@ use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
 use App\Services\Clients\VitoClient;
+use RuntimeException;
 
 /**
  * Sets up the backups of every site of a Vito server: its files and its database, taken daily and kept as daily,
@@ -41,7 +42,13 @@ class VitoBackups
         $storage = $this->storage($client, $server);
         $lines = [];
 
-        foreach ($client->sites($server) as $remote) {
+        foreach ($client->sites($server) as $index => $remote) {
+            // The first backup to a storage installs the tool for it on the server. Backups that start beside it
+            // try the same at the same moment and can fail, so the first one is given time to finish.
+            if ($index === 1) {
+                $this->waitForFirstBackups($client, $server);
+            }
+
             $site = Site::query()->where('domain', strtolower((string) $remote['domain']))->first();
 
             // The database of a site that was created from here is known; otherwise the plugin looks for one that
@@ -57,6 +64,31 @@ class VitoBackups
         }
 
         return [...$lines, "Storage provider: #{$storage['id']} ".($storage['profile'] ?? $storage['provider'] ?? '').'.'];
+    }
+
+    /**
+     * Take the backups of the server again whose last run failed.
+     *
+     * @return list<string>
+     */
+    public function retryFailed(Server $server): array
+    {
+        $client = VitoClient::make();
+
+        return collect($client->backups($server) ?? [])
+            ->filter(fn (array $backup) => ($backup['last_file']['status'] ?? null) === 'failed')
+            ->map(function (array $backup) use ($client, $server): string {
+                $client->runBackup($server, (int) $backup['id']);
+
+                return "Backup #{$backup['id']} of ".($backup['path'] ?? $backup['database']).' was started again. It had failed'.(filled($backup['last_file']['message'] ?? null) ? ': '.$backup['last_file']['message'] : ' without a reason being recorded').'.';
+            })->values()->all();
+    }
+
+    private function waitForFirstBackups(VitoClient $client, Server $server): void
+    {
+        rescue(fn () => retry(30, fn () => collect($client->backups($server) ?? [])->contains(fn (array $backup) => ($backup['last_file']['status'] ?? null) === 'creating')
+            ? throw new RuntimeException('The first backups are still being taken.')
+            : true, 5000), report: false);
     }
 
     /**

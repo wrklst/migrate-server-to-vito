@@ -148,6 +148,14 @@ class VitoClient extends ApiClient
     }
 
     /**
+     * Take a backup now. Needs the plugin "Backup Policies" from version 0.1.1 on.
+     */
+    public function runBackup(Server $server, int $backupId): void
+    {
+        $this->forServer($server)->post("backup-policies/backups/{$backupId}/run")->throw();
+    }
+
+    /**
      * Create a worker (a process kept running by Supervisor) for a site.
      *
      * @param  array{name: string, command: string, user: string, numprocs: int}  $worker

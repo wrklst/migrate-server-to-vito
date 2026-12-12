@@ -144,8 +144,15 @@
                                                     @case(StepType::RemoveFromPanel)
                                                         {{ $step->source_panel === \App\Enums\Panel::Forge ? 'Archives' : 'Removes' }} {{ $step->targetServer->name }} in {{ $step->source_panel->label() }}. The machine at Hetzner is kept.
                                                         @break
-                                                    @default
-                                                        Deletes the files and database of {{ $step->site->domain }} on {{ $step->sourceServer->name }}.
+                                                    @case(StepType::TakeOffline)
+                                                        Puts every WordPress site on {{ $step->targetServer->name }} into maintenance mode: visitors see "briefly unavailable" until the site is restored on Vito.
+                                                        @break
+                                                    @case(StepType::RemoveVolume)
+                                                        Deletes the Hetzner volume with the copy of {{ $step->targetServer->name }}. Only when every site was checked on the new server.
+                                                        @break
+                                                    @case(StepType::RemoveOldSite)
+                                                        Deletes the files and database of {{ $step->site?->domain }} on {{ $step->sourceServer?->name }}.
+                                                        @break
                                                 @endswitch
                                             </p>
                                         @endif

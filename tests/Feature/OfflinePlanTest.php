@@ -975,3 +975,13 @@ test('a rehearsal that is a few hours old is kept instead of being downloaded ag
     expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('is on this machine already and was kept');
     Process::assertNothingRan();
 });
+
+test('the plan page shows what each destructive step of a volume plan does', function () {
+    volumePlan($this->server);
+
+    $this->get(route('plan.show'))->assertOk()->assertSee('Deletes the Hetzner volume with the copy of '.$this->server->name);
+
+    offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::CreateVolume);
+
+    $this->get(route('plan.show'))->assertOk()->assertSee('Puts every WordPress site on '.$this->server->name.' into maintenance mode');
+});

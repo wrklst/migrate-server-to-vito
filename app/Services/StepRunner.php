@@ -46,6 +46,11 @@ class StepRunner
         try {
             $this->guard($step);
 
+            // A site of some gigabytes travels for an hour. The plan says so meanwhile, instead of showing the last result.
+            if ($step->type === StepType::BackupSite) {
+                $step->fill(['status' => StepStatus::Waiting, 'output' => 'Saving the site to this machine since '.now()->format('H:i').'. Large sites take up to an hour or more.'])->save();
+            }
+
             $output = match ($step->type) {
                 StepType::CreateSite => $this->createSite($step),
                 StepType::VerifyMove => $this->verifyMove($step),

@@ -3,6 +3,7 @@
 namespace App\Services\Clients;
 
 use App\Enums\Provider;
+use App\Exceptions\StepBlocked;
 use App\Models\Server;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
@@ -152,7 +153,13 @@ class VitoClient extends ApiClient
      */
     public function runBackup(Server $server, int $backupId): void
     {
-        $this->forServer($server)->post("backup-policies/backups/{$backupId}/run")->throw();
+        try {
+            $this->forServer($server)->post("backup-policies/backups/{$backupId}/run")->throw();
+        } catch (RequestException $exception) {
+            throw $exception->response->status() === 404
+                ? new StepBlocked('The plugin "Backup Policies" in Vito is older than 0.1.1 and cannot start a backup. Update it under Admin → Plugins, then run this again.')
+                : $exception;
+        }
     }
 
     /**

@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Enums\StepType;
+use App\Exceptions\StepBlocked;
 use App\Models\MigrationPlan;
 use App\Models\MigrationStep;
 use App\Models\Server;
@@ -26,7 +27,7 @@ abstract class MigratorCommand extends Command
     {
         try {
             return $this->respond($this->run_());
-        } catch (InvalidArgumentException $exception) {
+        } catch (InvalidArgumentException|StepBlocked $exception) {
             $this->line(json_encode(['error' => $exception->getMessage()], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
 
             return self::FAILURE;

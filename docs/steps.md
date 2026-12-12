@@ -35,7 +35,7 @@ or site typed in.
 
 | Step | How | What it does |
 | --- | --- | --- |
-| Record the settings of the running site | automatic | Reads what cannot be looked up once the server is gone and keeps it in `setup.json`. For an application it finds the database in the configuration files and checks that it can log in. |
+| Record the settings of the running site | automatic | Adds the SSH key of this machine to the user of the site in SpinupWP where it is missing (the key has to be one of the team's keys). Reads what cannot be looked up once the server is gone and keeps it in `setup.json`. For an application it finds the database in the configuration files and checks that it can log in. |
 | Save files and database to this machine (rehearsal) | automatic | A complete backup while the site keeps running. |
 | ⚠ Take the sites of the server offline | automatic | WordPress sites answer "briefly unavailable" from here on. Refuses until every site was recorded and rehearsed. |
 | Save every site to this machine for the last time | automatic | One site per run; run it again until all are saved. |

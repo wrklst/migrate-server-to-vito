@@ -30,6 +30,12 @@ beforeEach(function () {
 
     Storage::fake('local');
 
+    // The key of the machine the tool runs on, which SpinupWP knows as a key of the team.
+    $this->realHome = $_SERVER['HOME'] ?? null;
+    $_SERVER['HOME'] = sys_get_temp_dir().'/migrator-offline-test-home';
+    File::ensureDirectoryExists($_SERVER['HOME'].'/.ssh');
+    File::put($_SERVER['HOME'].'/.ssh/id_ed25519.pub', 'ssh-ed25519 AAAATESTKEY migrator-tests');
+
     $this->server = Server::factory()->create(['name' => 'solo', 'ip_address' => '203.0.113.9', 'spinupwp_id' => 1, 'hetzner_id' => 501, 'hetzner_project' => 'p1']);
     $this->shop = Site::factory()->on($this->server)->create(['domain' => 'shop.example', 'additional_domains' => ['www.shop.example'], 'site_user' => 'shop', 'spinupwp_id' => 10, 'is_wordpress' => true]);
     $this->blog = Site::factory()->on($this->server)->create(['domain' => 'blog.example', 'site_user' => 'blog', 'spinupwp_id' => 11, 'is_wordpress' => true]);
@@ -38,6 +44,11 @@ beforeEach(function () {
     DnsRecord::query()->create(['provider' => 'bunny', 'zone_id' => 'z1', 'zone_domain' => 'shop.example', 'record_id' => 'r1', 'fqdn' => 'shop.example', 'type' => 'A', 'value' => '203.0.113.9', 'ttl' => 300]);
 
     $this->plan = (new PlanBuilder)->build(PlanStrategy::Offline, collect([$this->server]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+});
+
+afterEach(function () {
+    File::deleteDirectory($_SERVER['HOME']);
+    $_SERVER['HOME'] = $this->realHome;
 });
 
 function offlineStep(StepType $type, ?Site $site = null): MigrationStep
@@ -107,7 +118,7 @@ test('one spinupwp server is enough, a parking server or a forge server is refus
 });
 
 test('the settings of a running site are recorded on this machine before anything else', function () {
-    Http::fake(['api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', 'page_cache' => ['enabled' => true, 'duration' => 4, 'duration_unit' => 'h'], 'cron' => ['enabled' => true, 'interval' => 5]]])]);
+    Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 10, 'domain' => 'shop.example', 'page_cache' => ['enabled' => true, 'duration' => 4, 'duration_unit' => 'h'], 'cron' => ['enabled' => true, 'interval' => 5]]])]);
     Process::fake(fn () => Process::result(json_encode(['ini' => ['memory_limit' => '512M'], 'pm' => 'static', 'children' => 20, 'modules' => ['imagick', 'redis']])."\n---CRONTAB---\n*/5 * * * * cd /sites/shop.example/files/ && wp cron event run"));
 
     $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $this->shop)));
@@ -124,7 +135,7 @@ test('the settings of a running site are recorded on this machine before anythin
 });
 
 test('a site with setup that is not carried over stops the server before anything goes offline', function () {
-    Http::fake(['api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', 'disabled_at' => '2026-11-01T00:00:00Z']])]);
+    Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 10, 'domain' => 'shop.example', 'disabled_at' => '2026-11-01T00:00:00Z']])]);
     Process::fake();
 
     $this->post(route('steps.run', $capture = offlineStep(StepType::CaptureSetup, $this->shop)));
@@ -494,7 +505,7 @@ test('sites that are not wordpress are set up like the others, and backups end t
 
 test('the database of an application is found in its configuration and settles what spinupwp does not tell', function () {
     $app = applicationPlan($this->server);
-    Http::fake(['api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77], 'git' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main']]])]);
+    Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77], 'git' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main']]])]);
     Process::fake(fn ($process) => match (true) {
         str_contains((string) $process->input, 'DISCOVER') => Process::result("\n".json_encode(['database' => ['name' => 'cti', 'user' => 'cti_user', 'password' => "p'w\"1", 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php']])),
         default => Process::result(json_encode(['ini' => ['memory_limit' => '256M'], 'pm' => 'dynamic', 'children' => 5, 'modules' => []])."\n---CRONTAB---\n"),
@@ -510,7 +521,7 @@ test('the database of an application is found in its configuration and settles w
 
 test('an application whose database is not found stays stopped', function () {
     $app = applicationPlan($this->server);
-    Http::fake(['api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77]]])]);
+    Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77]]])]);
     Process::fake(fn ($process) => str_contains((string) $process->input, 'DISCOVER') ? Process::result("\n".json_encode(['database' => null, 'files' => 3, 'tried' => 0])) : Process::result(''));
 
     $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $app)));
@@ -632,3 +643,36 @@ test('redirects to the main domain are carried over, a redirect to somewhere els
 
     expect(SetupItem::query()->where('site_id', $site->id)->blocking()->pluck('key')->all())->toBe(['domain_redirects']);
 });
+
+test('the key of this machine is added to the user of a site in spinupwp before the site is read', function () {
+    Http::fake([
+        'api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 3, 'name' => 'Somebody else', 'publickey' => 'ssh-ed25519 AAAAOTHER x'], ['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY laptop']]]),
+        'api.spinupwp.app/v1/sites/10/site-user/ssh-keys' => Http::response(['event_id' => 99]),
+        'api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', 'user_auth' => 'publickey', 'ssh_keys' => [['id' => 3, 'name' => 'Somebody else']]]]),
+    ]);
+    Process::fake();
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $this->shop)));
+
+    // SpinupWP needs a moment to put the key on the server, so nothing logs in yet.
+    expect($step->refresh())->status->toBe(StepStatus::Waiting)->output->toContain('"This machine" of this machine was added to the user of shop.example');
+    Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/sites/10/site-user/ssh-keys') && $request['ssh_key_id'] === 7);
+    Process::assertNothingRan();
+});
+
+test('a site user that logs in with a password or a key spinupwp does not know is left alone', function (array $site, array $teamKeys, string $message) {
+    Http::fake([
+        'api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => $teamKeys]),
+        'api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['id' => 10, 'domain' => 'shop.example', ...$site]]),
+    ]);
+    Process::fake();
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain($message);
+    Http::assertNotSent(fn ($request) => $request->method() !== 'GET');
+    Process::assertNothingRan();
+})->with([
+    'password login' => [['user_auth' => 'password', 'ssh_keys' => []], [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY x']], 'logs in with a password'],
+    'key unknown to the team' => [['user_auth' => 'publickey', 'ssh_keys' => []], [['id' => 3, 'name' => 'Somebody else', 'publickey' => 'ssh-ed25519 AAAAOTHER x']], 'is not among the SSH keys of the SpinupWP team'],
+]);

@@ -672,6 +672,16 @@ class StepRunner
 
         $panel = $site->spinupwp_id ? SpinupWpClient::make()->site($site->spinupwp_id) : throw new StepBlocked("{$site->domain} is not known to SpinupWP any more.");
 
+        // Everything from here on logs in as the user of the site. SpinupWP authorizes keys per site user, so the
+        // key of this machine is added where it is missing. SpinupWP needs a moment to put it on the server.
+        $key = collect(['id_ed25519.pub', 'id_rsa.pub'])->map(fn (string $file) => ($_SERVER['HOME'] ?? getenv('HOME'))."/.ssh/{$file}")->first(fn (string $path) => is_file($path))
+            ?? throw new StepBlocked('This machine has no public SSH key in ~/.ssh.');
+        $authorized = SpinupWpClient::make()->authorizeKey($site->spinupwp_id, (string) file_get_contents($key));
+
+        if ($authorized !== null) {
+            throw new StepNotReady($authorized.' SpinupWP is putting it on the server. Run this step again in a minute.');
+        }
+
         // SpinupWP only tells that a site which is not WordPress has a database. Which one is found in its configuration.
         $database = null;
 

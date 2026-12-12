@@ -154,7 +154,9 @@ class VitoSiteSetup
         // A site behind a password, or one whose front controller swallows the request, does not answer the probe.
         // Then the settings are read from the configuration of PHP-FPM and of the pool of the site instead.
         $version = preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? $site->php_version : '';
-        $fallback = '$k = '.$keys.'; $ini = array_map("ini_get", array_combine($k, $k)); $pool = (string) @file_get_contents((string) getenv("POOL"));'
+        $fallback = '$k = '.$keys.'; $ini = array_map("ini_get", array_combine($k, $k)); $file = (string) getenv("POOL"); $pool = $file !== "" ? (string) @file_get_contents($file) : "";'
+            // The command line runs without time limits whatever php.ini says, so these two come from the file itself.
+            .' $fromFile = @parse_ini_file((string) getenv("FPM_INI"), false, INI_SCANNER_RAW) ?: []; foreach (["max_execution_time", "max_input_time"] as $key) { if (isset($fromFile[$key])) { $ini[$key] = $fromFile[$key]; } }'
             .' foreach ($k as $key) { if (preg_match("/^php_(?:admin_)?value\\[".preg_quote($key, "/")."\\]\\s*=\\s*(.+)$/m", $pool, $m)) { $ini[$key] = trim($m[1]); } }'
             .' preg_match("/^pm\\s*=\\s*(\\w+)/m", $pool, $pm); preg_match("/^pm\\.max_children\\s*=\\s*(\\d+)/m", $pool, $children);'
             .' echo json_encode(["ini" => $ini, "pm" => $pm[1] ?? "dynamic", "children" => (int) ($children[1] ?? 5), "modules" => array_map("strtolower", get_loaded_extensions()), "source" => "configuration"]);';
@@ -164,7 +166,8 @@ class VitoSiteSetup
             ."case \"\$OUT\" in\n  '{\"ini\"'*) echo \"\$OUT\" ;;\n  *)\n"
             ."    V={$version}; [ -n \"\$V\" ] || V=\$(php -r 'echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;')\n"
             ."    export POOL=\$(grep -lE \"^user *= *\$(whoami)\$\" /etc/php/\$V/fpm/pool.d/*.conf 2>/dev/null | head -n 1)\n"
-            ."    php\$V -c /etc/php/\$V/fpm/php.ini <<'FALLBACK'\n<?php {$fallback}\nFALLBACK\n    ;;\nesac\n"
+            ."    export FPM_INI=/etc/php/\$V/fpm/php.ini\n"
+            ."    php\$V -c \$FPM_INI <<'FALLBACK'\n<?php {$fallback}\nFALLBACK\n    ;;\nesac\n"
             ."echo; echo '---CRONTAB---'; crontab -l 2>/dev/null | grep -v '^#' || true\n";
 
         $output = $this->ssh($source, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp), 'bash -s', $script);

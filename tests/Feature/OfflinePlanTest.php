@@ -331,7 +331,7 @@ test('a site is restored from this machine with the database credentials of the 
         ->and($this->shop->refresh())->vito_id->toBe(9)->spinupwp_id->toBeNull()->current_server_id->toBe($this->server->id);
 
     Process::assertRan(fn ($process) => is_array($process->command) && str_contains(implode(' ', $process->command), 'cat > migrate-restore/shop.example/files.tar.gz') && str_contains(implode(' ', $process->command), 'vito@203.0.113.9'));
-    Process::assertRan(fn ($process) => collect(['FILES_FROM=$S/unpacked/files', 'rsync -a --delete $FILES_FROM/ /home/shop/shop.example/', 'mysql shop', "'secretpw'", 'chown -R shop:shop /home/shop/shop.example', "grep -l 'Vito migrator'"])
+    Process::assertRan(fn ($process) => collect(['FILES_FROM=$S/unpacked/files', 'rsync -a --delete $FILES_FROM/ /home/shop/shop.example/', 'mysql shop', "'secretpw'", 'chown -R shop:shop /home/shop/shop.example', 'chmod -R g+rX /home/shop/shop.example', "grep -l 'Vito migrator'"])
         ->every(fn ($needle) => str_contains((string) $process->input, $needle)));
 });
 

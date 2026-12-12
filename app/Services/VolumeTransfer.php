@@ -248,6 +248,8 @@ class VolumeTransfer
 
         Process::timeout(120)->input(<<<BASH
         set -e
+        # Hetzner reports the volume as attached a moment before the server sees the device.
+        for i in \$(seq 1 20); do [ -b {$device} ] && break; sleep 2; done
         [ -b {$device} ] || { echo "The volume is not attached to the server yet."; exit 1; }
         mkdir -p {$mount}
         mountpoint -q {$mount} || mount -o ro {$device} {$mount}

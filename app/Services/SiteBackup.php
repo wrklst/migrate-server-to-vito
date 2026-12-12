@@ -208,6 +208,9 @@ class SiteBackup
         rm -f {$path}/vito-migrator-db.sql.gz
         {$credentials}
         chown -R {$user}:{$user} {$path}
+        # On Vito the web server reads the files of a site through the group of the site user. Sites come with modes
+        # such as 604 and 705 that leave the group out, which was enough where the web server was "everybody else".
+        chmod -R g+rX {$path}
         rm -rf \$S
         # The site has to be able to log in with what its configuration says.
         {$login}

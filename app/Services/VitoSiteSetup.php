@@ -201,6 +201,8 @@ class VitoSiteSetup
         $oldPath = "/sites/{$site->domain}/files";
         $root = TransferScript::webRoot(Panel::Vito, $site, $path);
         $crontab = str_replace([$oldPath.'/', $oldPath, "/sites/{$site->domain}"], [$path.'/', $path, "/home/{$user}"], $probe['crontab']);
+        // SpinupWP gives every site user its own `php` and starts cron in the directory above the files.
+        $crontab = str_replace(['~/.local/bin/php ', ' ./files/', ' files/'], ["/usr/bin/php{$php} ", " {$path}/", " {$path}/"], $crontab);
         $crontab = preg_replace('#\bphp8\.\d\b#', "php{$php}", $crontab);
         $cacheConf = $cache ? $this->cacheConf($user, $cache) : '';
         $purge = $this->purgeScript($user);

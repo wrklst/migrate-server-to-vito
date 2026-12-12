@@ -13,6 +13,7 @@ use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
 use App\Services\PlanBuilder;
+use App\Services\ReleaseDeployment;
 use App\Services\SetupAudit;
 use App\Services\SiteBackup;
 use App\Services\TransferScript;
@@ -539,12 +540,15 @@ test('the database of an application is found in its configuration and settles w
     Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77], 'git' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main']]])]);
     Process::fake(fn ($process) => match (true) {
         str_contains((string) $process->input, 'DISCOVER') => Process::result("\n".json_encode(['database' => ['name' => 'cti', 'user' => 'cti_user', 'password' => "p'w\"1", 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php']])),
+        str_contains((string) $process->input, '---OTHER---') => Process::result("commit=6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---OTHER---\napp/Config.php\ncache/users.cache\nnode_modules/\nvendor/\n---TRACKED---\napp/Utils.php\ncache/.htaccess\nlog/index.php\nindex.php\n---IGNORE---\n/app/Config.php\n/vendor\n/log/*.log\n"),
         default => Process::result(json_encode(['ini' => ['memory_limit' => '256M'], 'pm' => 'dynamic', 'children' => 5, 'modules' => []])."\n---CRONTAB---\n"),
     });
 
     $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $app)));
 
     expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Database cti (user cti_user, 9 tables), found in app/Config.php')
+        ->output->toContain('at commit 6172332')->toContain('Kept across deployments, because Git does not track them here: app/Config.php, cache/, log/.')
+        ->and($step->metaValue('release'))->toBe(['commit' => '6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'shared' => ['app/Config.php', 'cache/', 'log/']])
         ->and($step->metaValue('database'))->toMatchArray(['name' => 'cti', 'user' => 'cti_user'])
         ->and($app->refresh()->database_name)->toBe('cti')
         ->and(SetupItem::query()->where('site_id', $app->id)->blocking()->count())->toBe(0);
@@ -1059,4 +1063,70 @@ test('what the old vhost tried for a request is read from the configuration back
     File::delete($path);
 
     expect(ConfigBackup::routing($this->server, $this->shop))->toBeNull();
+});
+
+test('what git does not track on a running site is shared between releases: files next to code, whole directories that only hold data', function () {
+    $shared = ReleaseDeployment::shared(
+        ['app/Config.php', 'app/ConfigPhone.php', 'cache/getUsersNumbers.cache', 'cache/jwks.cache', 'cache/runlog', 'log/log_15.6.2020.log', 'node_modules/', 'vendor/', 'uploads/', '.env', '../escape', 'bad;name'],
+        ['app/Utils.php', 'app/.htaccess', 'cache/.htaccess', 'cache/index.php', 'log/.htaccess', 'index.php', 'tmp/.gitkeep'],
+        ['/app/Config.php', '/vendor', '/node_modules', '.env', '/log/*.log', '/cache/*.cache', '/tmp/*.tmp', '*.swp', '# a comment'],
+    );
+
+    expect($shared)->toBe(['.env', 'app/Config.php', 'app/ConfigPhone.php', 'cache/', 'log/', 'tmp/', 'uploads/']);
+});
+
+test('a site from a repository comes to vito with releases: its old files are the first release, deployments build the next ones', function () {
+    $app = applicationPlan($this->server);
+    $credentials = ['name' => 'cti', 'user' => 'cti_user', 'password' => 'pw1', 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php'];
+    $probe = ['ini' => ['memory_limit' => '128M'], 'pm' => 'dynamic', 'children' => 1, 'modules' => [], 'crontab' => "5 8 * * * ~/.local/bin/php ./files/update.php --token=t > /dev/null 2>&1\n0 3 * * * cd /sites/app.example/files && php update_pt.php"];
+    offlineStep(StepType::CaptureSetup, $app)->fill(['status' => StepStatus::Done, 'meta' => ['database' => $credentials, 'probe' => $probe, 'release' => ['commit' => str_repeat('a', 40), 'shared' => ['app/Config.php', 'cache/']]]])->save();
+    offlineFinish(StepType::BackupSite);
+
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'information_schema') ? Process::result('files=40 tables=9') : Process::result('own'));
+    Http::fake([
+        'vito.test/api/projects/3/source-controls*' => Http::response(['data' => [['id' => 1, 'name' => 'Acme', 'provider' => 'github-app']]]),
+        'vito.test/*/sites*' => fn ($request) => $request->method() === 'GET'
+            ? Http::response(['data' => [['id' => 9, 'status' => 'ready']]])
+            : Http::response(['id' => 9, 'path' => '/home/appuser/app.example']),
+        'vito.test/*' => Http::response(['id' => 5]),
+    ]);
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+
+    $this->post(route('steps.run', $create = offlineStep(StepType::CreateSite, $app)));
+
+    expect($create->refresh())->status->toBe(StepStatus::Done)->output->toContain('Deployments build a new release in .deploy/releases')->toContain('Shared between them: app/Config.php, cache/.');
+
+    // Node.js is asked for because the deploy script uses npm. The script builds beside the live release.
+    Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/sites') && $request['type'] === 'php' && $request['package_manager'] === 'node');
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/sites/9/deployment-script')
+        && collect(['git fetch origin "$BRANCH"', 'git archive "origin/$BRANCH" | tar -x -C "$RELEASE"', "composer install\nnpm install", 'ln -sfn "$BASE/shared/app/Config.php" "$RELEASE/app/Config.php"', 'ln -sfn "$BASE/shared/cache" "$RELEASE/cache"', 'mv -Tf "$BASE/current.new" "$BASE/current"', 'head -n -5'])
+            ->every(fn ($needle) => str_contains($request['script'], $needle))
+        // The release only goes live after it was built.
+        && strpos($request['script'], 'npm install') < strpos($request['script'], 'mv -Tf'));
+
+    savedBackup($app, $this->server);
+    File::put(SiteBackup::directory($app, $this->server).'/manifest.json', json_encode(['remote_path' => '/sites/app.example/files', 'final' => true, 'taken_at' => now()->toIso8601String(), 'files' => ['count' => 40, 'archive_bytes' => 500], 'database' => ['saved' => true, 'tables' => 9, 'archive_bytes' => 300]]));
+
+    $this->post(route('steps.run', $restore = offlineStep(StepType::RestoreSite, $app)));
+
+    expect($restore->refresh())->status->toBe(StepStatus::Done);
+
+    Process::assertRan(fn ($process) => collect([
+        'rsync -a --delete $FILES_FROM/ /home/appuser/app.example/.deploy/releases/initial/',
+        'mv "/home/appuser/app.example/.deploy/releases/initial/app/Config.php" "/home/appuser/app.example/.deploy/shared/app/Config.php"',
+        'ln -sfn "/home/appuser/app.example/.deploy/shared/cache" "/home/appuser/app.example/.deploy/releases/initial/cache"',
+        'ln -sfn /home/appuser/app.example/.deploy/releases/initial /home/appuser/app.example/.deploy/current',
+    ])->every(fn ($needle) => str_contains((string) $process->input, $needle))
+        // The clone Vito made is not overwritten with the old files.
+        && ! str_contains((string) $process->input, 'rsync -a --delete $FILES_FROM/ /home/appuser/app.example/'."\n"));
+
+    configBackup($this->server);
+    $this->post(route('steps.run', $configure = offlineStep(StepType::ConfigureSite, $app)));
+
+    expect($configure->refresh())->status->toBe(StepStatus::Done);
+
+    // The web server answers from the live release, and cron runs there with the PHP of the server.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'root /home/appuser/app.example/.deploy/current;'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, '5 8 * * * /usr/bin/php8.5 /home/appuser/app.example/.deploy/current/update.php --token=t')
+        && str_contains((string) $process->input, 'cd /home/appuser/app.example/.deploy/current && php update_pt.php'));
 });

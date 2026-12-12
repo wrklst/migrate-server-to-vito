@@ -253,7 +253,14 @@ class StepRunner
 
         if ($sourceControl !== null) {
             $payload = [...$payload, 'type' => ($git['laravel'] ?? false) ? 'laravel' : 'php', 'source_control' => $sourceControl['id'], 'repository' => $repository, 'branch' => $git['branch'] ?? 'main', 'composer' => false];
+
+            // Vito installs Composer for the user of every such site, and Node.js only when asked.
+            if (ReleaseDeployment::needsNode((string) ($git['deploy_script'] ?? ''))) {
+                $payload['package_manager'] = 'node';
+            }
         }
+
+        $release = $inPlace ? $this->captureOf($step)?->metaValue('release') : null;
 
         $created = $client->createSite($target, array_filter($payload, fn (mixed $value) => $value !== null));
 
@@ -263,14 +270,20 @@ class StepRunner
         $lines[] = "Site #{$created['id']} was created on {$target->name}. Vito is installing it now.";
 
         if ($sourceControl !== null) {
-            $translated = ($git['forge'] ?? false)
-                ? ForgeScripts::deployment($site, (string) ($git['deploy_script'] ?? ''))
-                : ['script' => trim("cd \$SITE_PATH\ngit pull origin \$BRANCH\n".trim((string) ($git['deploy_script'] ?? ''))), 'notes' => []];
+            $translated = match (true) {
+                (bool) ($git['forge'] ?? false) => ForgeScripts::deployment($site, (string) ($git['deploy_script'] ?? '')),
+                $release !== null => ['script' => ReleaseDeployment::script((string) ($git['deploy_script'] ?? ''), $release['shared']), 'notes' => []],
+                default => ['script' => trim("cd \$SITE_PATH\ngit pull origin \$BRANCH\n".trim((string) ($git['deploy_script'] ?? ''))), 'notes' => []],
+            };
 
             $client->updateDeploymentScript($target, $created['id'], $translated['script']);
 
             $lines[] = "It is connected to {$repository} ({$payload['branch']}) through the source control \"{$sourceControl['name']}\", with the deploy script of ".$step->source_panel->label().'.';
             $lines = [...$lines, ...array_map(fn (string $note) => "! {$note}", $translated['notes'])];
+
+            if ($release !== null) {
+                $lines[] = 'Deployments build a new release in '.ReleaseDeployment::DIRECTORY.'/releases and switch to it when it is complete; the last '.ReleaseDeployment::KEEP.' stay. Shared between them: '.($release['shared'] === [] ? 'nothing' : implode(', ', $release['shared'])).'.';
+            }
 
             if ($git['push_enabled'] ?? false) {
                 $lines[] = '! Push-to-deploy was on in SpinupWP. Switch on auto deployment for the site in Vito; that setting has no API.';
@@ -296,7 +309,7 @@ class StepRunner
             ? ($this->captureOf($step)?->metaValue('probe') ?? throw new StepBlocked("The settings {$step->site->domain} ran with were not recorded before its server was rebuilt."))
             : null;
 
-        $lines = app(VitoSiteSetup::class)->configure($step->site, $step->sourceServer, $step->targetServer, $created->metaValue('path'), $probe, $inPlace);
+        $lines = app(VitoSiteSetup::class)->configure($step->site, $step->sourceServer, $step->targetServer, $this->servedFrom($step, $created), $probe, $inPlace);
 
         $step->mergeMeta(['configured' => true]);
 
@@ -504,7 +517,7 @@ class StepRunner
 
         // Sites set up by the migrator have their certificate already; what is left starts only now that DNS points here.
         if ($step->sibling(StepType::ConfigureSite)?->metaValue('configured')) {
-            return implode("\n", app(VitoSiteSetup::class)->finish($step->site, $step->targetServer, $created->metaValue('path'), $step->plan->strategy->restoresFromBackup()));
+            return implode("\n", app(VitoSiteSetup::class)->finish($step->site, $step->targetServer, $this->servedFrom($step, $created), $step->plan->strategy->restoresFromBackup()));
         }
 
         if ($step->target_panel === Panel::Vito) {
@@ -678,6 +691,16 @@ class StepRunner
     /**
      * The step that recorded the settings of a site, where the plan has one.
      */
+    /**
+     * The directory a site answers from on Vito: its own, or the live release where it is deployed in releases.
+     */
+    private function servedFrom(MigrationStep $step, MigrationStep $created): ?string
+    {
+        $path = $created->metaValue('path');
+
+        return $path !== null && $this->captureOf($step)?->metaValue('release') !== null ? ReleaseDeployment::current($path) : $path;
+    }
+
     private function captureOf(MigrationStep $step, ?Site $site = null): ?MigrationStep
     {
         return MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->where('site_id', $site->id ?? $step->site_id)->first();
@@ -737,6 +760,18 @@ class StepRunner
         $step->mergeMeta(['probe' => $probe]);
 
         $lines = [];
+
+        // A site that is deployed from a repository comes to Vito with releases. Which of its files belong to the
+        // installation and not to the repository can only be seen while it runs.
+        if ($step->plan->strategy->restoresFromBackup() && SetupItem::query()->where('site_id', $site->id)->where('key', 'git')->exists()) {
+            $release = app(ReleaseDeployment::class)->inspect($server, $site);
+            $step->mergeMeta(['release' => $release]);
+
+            if ($release !== null) {
+                $lines[] = 'Deployed from its repository, at commit '.substr($release['commit'], 0, 7).'. On Vito every deployment gets its own release directory and goes live by switching a link.';
+                $lines[] = 'Kept across deployments, because Git does not track them here: '.($release['shared'] === [] ? 'nothing' : implode(', ', $release['shared'])).'.';
+            }
+        }
 
         // With a volume no backup is rehearsed on this machine. What a rehearsal would have shown is checked here,
         // while the site still runs: that its files can be counted and its database can be read.
@@ -881,6 +916,7 @@ class StepRunner
             $database, $created->metaValue('database_user', $database), (string) $created->metaValue('database_password'),
             keepGitConfig: (bool) $created->metaValue('git'),
             volume: $volume,
+            shared: $this->captureOf($step)?->metaValue('release')['shared'] ?? null,
         );
 
         // The site lives in Vito from here on; SpinupWP no longer knows it.

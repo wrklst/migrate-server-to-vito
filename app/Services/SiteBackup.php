@@ -154,7 +154,7 @@ class SiteBackup
      * @param  array{mount: string, files: int, tables: int}|null  $volume  Restore from a volume mounted on the server instead of from this machine.
      * @return array{files: int, tables: int}
      */
-    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null): array
+    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null, ?array $shared = null): array
     {
         set_time_limit(0);
 
@@ -192,15 +192,27 @@ class SiteBackup
             ? self::mysql('mysql', ['user' => $databaseUser, 'password' => $password, 'host' => 'localhost']).' '.escapeshellarg($database)." -e 'SELECT 1' > /dev/null || { echo 'login-failed'; exit 0; }"
             : 'true';
 
+        // A site that is deployed in releases keeps the clone Vito made. The copy of the old site becomes its first
+        // release, and what belongs to the installation moves to the shared directory.
+        $target = $shared === null ? $path : $path.'/'.ReleaseDeployment::DIRECTORY.'/releases/initial';
+        $counted = $shared === null ? $path : $path.'/'.ReleaseDeployment::DIRECTORY;
+        $adopt = $shared === null ? 'true' : ReleaseDeployment::adoptCommands($shared, $path);
+
+        if ($shared !== null) {
+            $saveGit = $restoreGit = 'true';
+        }
+
         // Root unpacks the archive, so owners and modes arrive as they were; the site user of Vito takes them over.
         $script = <<<BASH
         set -euo pipefail
         S=\$(eval echo ~\${SUDO_USER:-\$USER})/{$stage}
         {$unpack}
         {$saveGit}
-        rsync -a --delete \$FILES_FROM/ {$path}/
+        mkdir -p {$target}
+        rsync -a --delete \$FILES_FROM/ {$target}/
         {$restoreGit}
-        FILES=\$(find {$path} ! -type d | wc -l | tr -d ' ')
+        {$adopt}
+        FILES=\$(find {$counted} ! -type d ! -type l | wc -l | tr -d ' ')
         # The note that kept the site offline for the move does not come along.
         find {$path} -maxdepth 3 -name .maintenance -exec grep -l 'Vito migrator' {} + 2>/dev/null | xargs -r rm -f
         if [ -f \$DUMP ]; then gunzip -c \$DUMP | mysql {$database}; fi
@@ -323,7 +335,7 @@ class SiteBackup
     /**
      * The command that opens a shell for the user on the server; scripts are passed to it on standard input.
      */
-    protected function sshCommand(Server $server, string $user): string
+    public function sshCommand(Server $server, string $user): string
     {
         return "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -p {$server->ssh_port} {$user}@{$server->ip_address}";
     }

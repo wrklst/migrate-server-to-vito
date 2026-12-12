@@ -562,3 +562,18 @@ test('a forge site from a repository is created in vito from that repository and
 
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/workers/9') && $request['command'] === 'php8.5 /home/forgeapp/forge.example/artisan horizon' && $request['numprocs'] === 2 && $request['auto_restart'] === true);
 });
+
+test('the php version of vito servers can be set with the vito connection', function () {
+    expect(VitoServices::phpVersion())->toBe('8.5');
+
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v', 'php_version' => '8.6']])->save();
+
+    expect(VitoServices::phpVersion())->toBe('8.6')
+        ->and(collect(VitoServices::for($this->a))->firstWhere('type', 'php')['version'])->toBe('8.6')
+        ->and(ForgeScripts::worker(Site::factory()->make(['domain' => 'x.example']), 'php8.4 artisan horizon', '/home/forge/x.example', '/home/x/x.example'))->toBe('php8.6 /home/x/x.example/artisan horizon');
+
+    // Anything that is not a version falls back instead of ending up in a shell command.
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v', 'php_version' => '8.6; rm -rf /']])->save();
+
+    expect(VitoServices::phpVersion())->toBe('8.5');
+});

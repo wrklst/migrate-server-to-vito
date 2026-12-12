@@ -226,7 +226,7 @@ class StepRunner
             'domain' => $site->domain,
             'aliases' => $site->additional_domains ?? [],
             'user' => $user,
-            'php_version' => VitoServices::PHP_VERSION,
+            'php_version' => VitoServices::phpVersion(),
             'web_directory' => trim($site->public_folder, '/'),
         ];
 

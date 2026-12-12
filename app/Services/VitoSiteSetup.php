@@ -48,7 +48,7 @@ class VitoSiteSetup
         $probe ??= $this->probe($site, $source);
         $cache = SetupItem::query()->where('site_id', $site->id)->where('key', 'page_cache')->value('data');
         $rules = SetupItem::query()->where('site_id', $site->id)->where('key', 'nginx_rules')->value('data') ?? [];
-        $php = VitoServices::PHP_VERSION;
+        $php = VitoServices::phpVersion();
         $protected = SetupItem::query()->where('site_id', $site->id)->where('key', 'basic_auth')->exists();
 
         // Without its password file a protected site would be public, so it is not set up at all.

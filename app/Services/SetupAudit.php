@@ -21,7 +21,7 @@ class SetupAudit
      */
     public const array CATALOG = [
         'domains' => ['label' => 'Additional domains', 'outcome' => 'Added to the Vito site as aliases and repointed in DNS. They serve the site directly; redirects between them are left to the application.'],
-        'php' => ['label' => 'PHP version', 'outcome' => 'Every site runs on PHP '.VitoServices::PHP_VERSION.' in Vito, whatever version it ran before. Test sites that come from an older version.'],
+        'php' => ['label' => 'PHP version', 'outcome' => 'Every site runs on the one PHP version that is set for Vito servers (8.5 unless changed in the settings), whatever version it ran before. Test sites that come from an older version.'],
         'https' => ['label' => 'HTTPS', 'outcome' => "A new Let's Encrypt certificate is requested in Vito after DNS was switched."],
         'database' => ['label' => 'Database', 'outcome' => 'A database and user are created in Vito; the data is copied with the copy commands.'],
         'redis' => ['label' => 'Redis', 'outcome' => 'Redis is installed on the rebuilt server.'],

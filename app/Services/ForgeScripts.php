@@ -20,7 +20,7 @@ class ForgeScripts
      */
     public static function deployment(Site $site, string $forgeScript): array
     {
-        $php = 'php'.VitoServices::PHP_VERSION;
+        $php = 'php'.VitoServices::phpVersion();
         $notes = [];
         $releases = str_contains($forgeScript, '$CREATE_RELEASE()') || str_contains($forgeScript, '$ACTIVATE_RELEASE()');
         $lines = [];
@@ -75,7 +75,7 @@ class ForgeScripts
 
     private static function translate(Site $site, string $line, string $path): string
     {
-        $php = 'php'.VitoServices::PHP_VERSION;
+        $php = 'php'.VitoServices::phpVersion();
 
         $line = preg_replace('#/home/[^/\s]+/'.preg_quote($site->domain, '#').'(/current)?(?=/|\s|$|["\'])#', $path, $line);
 

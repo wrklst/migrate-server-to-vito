@@ -101,7 +101,7 @@ What holds for every installation:
   Hetzner rescue system once. Hetzner delete and rebuild protection is switched on at the end of every rebuild.
 - **Vito API limits**: services can only be chosen when the server is created; backups, the Security page, automatic
   updates and auto deployment have no API. The plan turns these into steps or reminders for a person.
-- **Policy built into the tool**: every server that comes to Vito gets one PHP version (`VitoServices::PHP_VERSION`),
+- **Policy built into the tool**: every server that comes to Vito gets one PHP version (`VitoServices::phpVersion()`, the setting "PHP version on Vito servers" of the Vito connection, 8.5 by default),
   ufw and fail2ban, SSH with keys only and no root login.
 - **When something is not supported**, the right fix is to add support in `App\Services\SetupAudit` and the step that
   should carry it over, with a test, not to work around the stop.

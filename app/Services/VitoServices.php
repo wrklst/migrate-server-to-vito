@@ -2,14 +2,27 @@
 
 namespace App\Services;
 
+use App\Enums\Provider;
+use App\Models\Connection;
 use App\Models\Server;
 
 class VitoServices
 {
     /**
-     * The PHP version of every site on a Vito server.
+     * The PHP version of every site on a Vito server, unless another one is set with the Vito connection.
      */
     public const string PHP_VERSION = '8.5';
+
+    /**
+     * The PHP version that is installed on rebuilt servers and that every site runs on there. It has to be one the
+     * Vito instance offers and the package sources of the server's Ubuntu release have.
+     */
+    public static function phpVersion(): string
+    {
+        $version = (string) Connection::for(Provider::Vito)->value('php_version');
+
+        return preg_match('/^\d+\.\d+$/', $version) === 1 ? $version : self::PHP_VERSION;
+    }
 
     /**
      * The database versions Vito can install, newest first.
@@ -39,7 +52,7 @@ class VitoServices
         }
 
         // Every server that comes to Vito runs one PHP version; sites on older versions are moved up to it.
-        $services[] = ['type' => 'php', 'name' => 'php', 'version' => self::PHP_VERSION];
+        $services[] = ['type' => 'php', 'name' => 'php', 'version' => self::phpVersion()];
 
         return [
             ...$services,

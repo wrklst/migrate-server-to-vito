@@ -7,8 +7,9 @@ The tool does what we needed so far. Known gaps:
 - **The offline strategy** is for SpinupWP servers. It refuses Forge servers.
 - **One copy per domain.** A site that is deployed on several servers at once (behind a load balancer, or an old
   and a new generation) is known on one of them only.
-- **One PHP version** for every server that comes to Vito. Applications that need an old PHP version have to be
-  updated first.
+- **One PHP version** for every server that comes to Vito, set with the Vito connection (8.5 by default).
+  Applications that need an older version have to be updated first. A newer one only works once Vito offers it and
+  the package sources of the server's Ubuntu release carry it with the extensions Vito installs.
 - **Vito has no API** for backups, the Security page, automatic updates and auto deployment. The tool leaves a step
   or a reminder for each.
 - **Source controls**: a site is created from its repository only when the Vito project has a source control whose

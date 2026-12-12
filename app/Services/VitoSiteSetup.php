@@ -83,7 +83,11 @@ class VitoSiteSetup
             .(($rules['uploads_directory_protected'] ?? false) ? ', no PHP in the uploads directory' : '')
             .($protected ? ', password protection with the users it had' : '').'.';
 
-        if ($routing !== null && $routing['try_files'] !== '$uri $uri/ /index.php?$args') {
+        if ($closed = array_values(array_diff($routing['deny'] ?? [], [self::DENIED]))) {
+            $lines[] = 'Closed, as the vhost on SpinupWP did beyond its defaults: '.implode(', ', $closed).'.';
+        }
+
+        if (($routing['try_files'] ?? null) !== null && $routing['try_files'] !== '$uri $uri/ /index.php?$args') {
             $lines[] = "Requests are answered as the vhost on SpinupWP did: try_files {$routing['try_files']}".($routing['error_page'] ? ", error_page {$routing['error_page']}" : '').'.';
         }
 
@@ -473,6 +477,11 @@ class VitoSiteSetup
      * @param  array<string, mixed>  $rules
      * @param  array{ini: array<string, string>}  $probe
      */
+    /**
+     * What SpinupWP closes on every site: configuration and log files.
+     */
+    private const DENIED = '~ \\.(ini|log|conf|blade.php)$';
+
     private function vhost(Site $site, string $user, string $path, string $php, ?array $cache, array $rules, array $probe, ?string $certificates = null, bool $protected = false, ?array $routing = null): string
     {
         // What the old vhost tried for a request is kept: a site that somebody set up to answer /about from
@@ -481,6 +490,10 @@ class VitoSiteSetup
         $tryFiles = $routing['try_files'] ?? '$uri $uri/ /index.php?$args';
         $errorPage = ($routing['error_page'] ?? null) ? "\n        error_page {$routing['error_page']};" : '';
         $staticFallback = str_contains($tryFiles, 'index.php') ? '/index.php?$args' : '=404';
+
+        // Configuration and log files are never served, as on SpinupWP, and neither is what the old vhost closed.
+        $denied = collect([self::DENIED, ...($routing['deny'] ?? [])])->unique()
+            ->map(fn (string $location) => "    location {$location} { deny all; }")->implode("\n");
 
         $aliases = implode(' ', $site->additional_domains ?? []);
         $all = implode(' ', $site->hostnames());
@@ -555,6 +568,7 @@ class VitoSiteSetup
 
             location ^~ /.well-known/acme-challenge/ { allow all;{$openChallenge} try_files \$uri =404; }
             location ~ /\\.(?!well-known).* { deny all; }
+        {$denied}
         {$hardening}
             location ~* \\.(?:css|js|jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\$ {
                 expires 1y;

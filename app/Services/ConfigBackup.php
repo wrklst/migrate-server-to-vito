@@ -138,8 +138,11 @@ class ConfigBackup
      * How the old vhost of a site answered requests, where somebody changed it by hand: the index files, and what
      * `location /` tried before giving up. A static site that serves /about from about.html depends on it.
      *
-     * @return array{index: string|null, try_files: string, error_page: string|null}|null Null when the backup has no vhost
-     *                                                                                    of the site or it has no such rule.
+     * Also every location the old vhost closed with `deny all`, such as SpinupWP's rule for .ini, .log and .conf
+     * files or one somebody added for the data files of an application: what was not reachable stays unreachable.
+     *
+     * @return array{index: string|null, try_files: string|null, error_page: string|null, deny: list<string>}|null Null when the backup
+     *                                                                                                             has no vhost of the site.
      */
     public static function routing(Server $server, Site $site): ?array
     {
@@ -152,18 +155,30 @@ class ConfigBackup
         $vhost = Process::run(['tar', '-xzOf', $path, "./etc/nginx/sites-available/{$site->domain}/{$site->domain}"])->output();
         $vhost = (string) preg_replace('/#[^\n]*/', '', $vhost);
 
-        if (preg_match('/location\s+\/\s*\{([^}]*)\}/', $vhost, $block) !== 1
-            || preg_match('/try_files\s+([$\w\s.\/=?-]+);/', $block[1], $tries) !== 1) {
+        if (trim($vhost) === '') {
             return null;
         }
 
+        $block = $tries = $index = $error = [];
+
+        if (preg_match('/location\s+\/\s*\{([^}]*)\}/', $vhost, $block) === 1) {
+            preg_match('/try_files\s+([$\w\s.\/=?-]+);/', $block[1], $tries);
+            preg_match('/error_page\s+(\d{3}(?:\s+\d{3})*\s+\/[\w.\/-]+);/', $block[1], $error);
+        }
+
         preg_match('/^\s*index\s+([\w\s.-]+);/m', $vhost, $index);
-        preg_match('/error_page\s+(\d{3}(?:\s+\d{3})*\s+\/[\w.\/-]+);/', $block[1], $error);
+        preg_match_all('/location\s+(~\*?|=|\^~)\s+(\S+)\s*\{\s*deny\s+all;\s*\}/', $vhost, $denied, PREG_SET_ORDER);
+
+        $squeeze = fn (string $text): string => trim((string) preg_replace('/\s+/', ' ', $text));
 
         return [
-            'index' => isset($index[1]) ? trim((string) preg_replace('/\s+/', ' ', $index[1])) : null,
-            'try_files' => trim((string) preg_replace('/\s+/', ' ', $tries[1])),
-            'error_page' => isset($error[1]) ? trim((string) preg_replace('/\s+/', ' ', $error[1])) : null,
+            'index' => isset($index[1]) ? $squeeze($index[1]) : null,
+            'try_files' => isset($tries[1]) ? $squeeze($tries[1]) : null,
+            'error_page' => isset($error[1]) ? $squeeze($error[1]) : null,
+            // Hidden files are closed by the new vhost anyway. A pattern that could end the rule early is not taken over.
+            'deny' => collect($denied)
+                ->reject(fn (array $rule) => str_contains($rule[2], '/\.') || preg_match('/[;{}"\']/', $rule[2]) === 1)
+                ->map(fn (array $rule) => "{$rule[1]} {$rule[2]}")->unique()->values()->all(),
         ];
     }
 

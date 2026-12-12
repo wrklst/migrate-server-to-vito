@@ -1046,7 +1046,7 @@ test('what the old vhost tried for a request is read from the configuration back
     $source = dirname($path).'/routing-'.$this->server->id;
 
     $vhosts = [
-        'shop.example' => "server {\n\troot /sites/shop.example/files/;\n\n\tindex index.html index.php;\n\n\t# Prevent access to hidden files\n\tlocation ~* /\\.(?!well-known\\/) {\n\t\tdeny all;\n\t}\n\n\tlocation / {\n\t\ttry_files \$uri \$uri.html \$uri/ =404;\n        error_page 404 /404.html;\n\t}\n\n\tlocation ~ \\.php\$ {\n\t\ttry_files \$uri =404;\n\t}\n}\n",
+        'shop.example' => "server {\n\troot /sites/shop.example/files/;\n\n\tindex index.html index.php;\n\n\t# Prevent access to hidden files\n\tlocation ~* /\\.(?!well-known\\/) {\n\t\tdeny all;\n\t}\n\n\tlocation ~ \\.(ini|log|conf|blade.php|cache)\$ {\n\t\tdeny all;\n\t}\n\tlocation ^~ /data/ { deny all; }\n\n\tlocation / {\n\t\ttry_files \$uri \$uri.html \$uri/ =404;\n        error_page 404 /404.html;\n\t}\n\n\tlocation ~ \\.php\$ {\n\t\ttry_files \$uri =404;\n\t}\n}\n",
         'blog.example' => "server {\n\tindex index.html index.php; # Managed by SpinupWP\n\tlocation / {\n\t\ttry_files \$uri \$uri/ /index.php?\$args;\n\t}\n}\n",
     ];
 
@@ -1057,8 +1057,8 @@ test('what the old vhost tried for a request is read from the configuration back
 
     exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
 
-    expect(ConfigBackup::routing($this->server, $this->shop))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri.html $uri/ =404', 'error_page' => '404 /404.html'])
-        ->and(ConfigBackup::routing($this->server, $this->blog))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri/ /index.php?$args', 'error_page' => null]);
+    expect(ConfigBackup::routing($this->server, $this->shop))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri.html $uri/ =404', 'error_page' => '404 /404.html', 'deny' => ['~ \.(ini|log|conf|blade.php|cache)$', '^~ /data/']])
+        ->and(ConfigBackup::routing($this->server, $this->blog))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri/ /index.php?$args', 'error_page' => null, 'deny' => []]);
 
     File::delete($path);
 
@@ -1126,7 +1126,9 @@ test('a site from a repository comes to vito with releases: its old files are th
     expect($configure->refresh())->status->toBe(StepStatus::Done);
 
     // The web server answers from the live release, and cron runs there with the PHP of the server.
-    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'root /home/appuser/app.example/.deploy/current;'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'root /home/appuser/app.example/.deploy/current;')
+        // Configuration and log files are closed on every site, as SpinupWP did.
+        && str_contains((string) $process->input, 'location ~ \.(ini|log|conf|blade.php)$ { deny all; }'));
     Process::assertRan(fn ($process) => str_contains((string) $process->input, '5 8 * * * /usr/bin/php8.5 /home/appuser/app.example/.deploy/current/update.php --token=t')
         && str_contains((string) $process->input, 'cd /home/appuser/app.example/.deploy/current && php update_pt.php'));
 });

@@ -77,11 +77,15 @@ class VitoSiteSetup
             $lines[] = $this->ensureCertificate($site, $target);
         }
 
-        $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $root, $php, $cache, $rules, $probe, $certificates, $protected)."\nVHOST\nnginx -t && systemctl reload nginx");
+        $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $root, $php, $cache, $rules, $probe, $certificates, $protected, $routing = ConfigBackup::routing($source, $site))."\nVHOST\nnginx -t && systemctl reload nginx");
         $lines[] = 'Nginx vhost written: HTTPS, redirects from HTTP and from the additional domains'
             .(($rules['xmlrpc_protected'] ?? false) ? ', XML-RPC blocked' : '')
             .(($rules['uploads_directory_protected'] ?? false) ? ', no PHP in the uploads directory' : '')
             .($protected ? ', password protection with the users it had' : '').'.';
+
+        if ($routing !== null && $routing['try_files'] !== '$uri $uri/ /index.php?$args') {
+            $lines[] = "Requests are answered as the vhost on SpinupWP did: try_files {$routing['try_files']}".($routing['error_page'] ? ", error_page {$routing['error_page']}" : '').'.';
+        }
 
         // The site is up with the certificate it had on SpinupWP. Its replacement is asked for now that the vhost
         // answers the challenge; if that does not work yet, the last step asks again.
@@ -467,8 +471,15 @@ class VitoSiteSetup
      * @param  array<string, mixed>  $rules
      * @param  array{ini: array<string, string>}  $probe
      */
-    private function vhost(Site $site, string $user, string $path, string $php, ?array $cache, array $rules, array $probe, ?string $certificates = null, bool $protected = false): string
+    private function vhost(Site $site, string $user, string $path, string $php, ?array $cache, array $rules, array $probe, ?string $certificates = null, bool $protected = false, ?array $routing = null): string
     {
+        // What the old vhost tried for a request is kept: a site that somebody set up to answer /about from
+        // about.html, or to end in its own 404 page, would otherwise redirect in circles or show nothing.
+        $index = $routing['index'] ?? 'index.php index.html';
+        $tryFiles = $routing['try_files'] ?? '$uri $uri/ /index.php?$args';
+        $errorPage = ($routing['error_page'] ?? null) ? "\n        error_page {$routing['error_page']};" : '';
+        $staticFallback = str_contains($tryFiles, 'index.php') ? '/index.php?$args' : '=404';
+
         $aliases = implode(' ', $site->additional_domains ?? []);
         $all = implode(' ', $site->hostnames());
         $certificates ??= "/etc/letsencrypt/live/{$site->domain}";
@@ -525,7 +536,7 @@ class VitoSiteSetup
             http2 on;
             server_name {$site->domain};
             root {$path};
-            index index.php index.html;
+            index {$index};
             charset utf-8;
             {$ssl}{$auth}
 
@@ -546,11 +557,11 @@ class VitoSiteSetup
             location ~* \\.(?:css|js|jpe?g|png|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|webm|pdf)\$ {
                 expires 1y;
                 access_log off;
-                try_files \$uri /index.php?\$args;
+                try_files \$uri {$staticFallback};
             }
 
             location / {
-                try_files \$uri \$uri/ /index.php?\$args;
+                try_files {$tryFiles};{$errorPage}
             }
 
             location ~ \\.php\$ {

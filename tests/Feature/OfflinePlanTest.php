@@ -1036,3 +1036,27 @@ test('with a volume a site is measured and its database read while it runs, inst
     'readable' => ['files=120 kilobytes=9 tables=12', StepStatus::Done, 'database with 12 tables that can be read'],
     'database not readable' => ['files=120 kilobytes=9 tables=0', StepStatus::Failed, 'The database of shop.example could not be read'],
 ]);
+
+test('what the old vhost tried for a request is read from the configuration backup, comments aside', function () {
+    $path = ConfigBackup::path($this->server);
+    $source = dirname($path).'/routing-'.$this->server->id;
+
+    $vhosts = [
+        'shop.example' => "server {\n\troot /sites/shop.example/files/;\n\n\tindex index.html index.php;\n\n\t# Prevent access to hidden files\n\tlocation ~* /\\.(?!well-known\\/) {\n\t\tdeny all;\n\t}\n\n\tlocation / {\n\t\ttry_files \$uri \$uri.html \$uri/ =404;\n        error_page 404 /404.html;\n\t}\n\n\tlocation ~ \\.php\$ {\n\t\ttry_files \$uri =404;\n\t}\n}\n",
+        'blog.example' => "server {\n\tindex index.html index.php; # Managed by SpinupWP\n\tlocation / {\n\t\ttry_files \$uri \$uri/ /index.php?\$args;\n\t}\n}\n",
+    ];
+
+    foreach ($vhosts as $domain => $vhost) {
+        File::ensureDirectoryExists("{$source}/etc/nginx/sites-available/{$domain}");
+        File::put("{$source}/etc/nginx/sites-available/{$domain}/{$domain}", $vhost);
+    }
+
+    exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
+
+    expect(ConfigBackup::routing($this->server, $this->shop))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri.html $uri/ =404', 'error_page' => '404 /404.html'])
+        ->and(ConfigBackup::routing($this->server, $this->blog))->toBe(['index' => 'index.html index.php', 'try_files' => '$uri $uri/ /index.php?$args', 'error_page' => null]);
+
+    File::delete($path);
+
+    expect(ConfigBackup::routing($this->server, $this->shop))->toBeNull();
+});

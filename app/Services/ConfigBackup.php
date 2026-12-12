@@ -135,6 +135,39 @@ class ConfigBackup
     }
 
     /**
+     * How the old vhost of a site answered requests, where somebody changed it by hand: the index files, and what
+     * `location /` tried before giving up. A static site that serves /about from about.html depends on it.
+     *
+     * @return array{index: string|null, try_files: string, error_page: string|null}|null Null when the backup has no vhost
+     *                                                                                    of the site or it has no such rule.
+     */
+    public static function routing(Server $server, Site $site): ?array
+    {
+        $path = self::path($server);
+
+        if (! is_file($path)) {
+            return null;
+        }
+
+        $vhost = Process::run(['tar', '-xzOf', $path, "./etc/nginx/sites-available/{$site->domain}/{$site->domain}"])->output();
+        $vhost = (string) preg_replace('/#[^\n]*/', '', $vhost);
+
+        if (preg_match('/location\s+\/\s*\{([^}]*)\}/', $vhost, $block) !== 1
+            || preg_match('/try_files\s+([$\w\s.\/=?-]+);/', $block[1], $tries) !== 1) {
+            return null;
+        }
+
+        preg_match('/^\s*index\s+([\w\s.-]+);/m', $vhost, $index);
+        preg_match('/error_page\s+(\d{3}(?:\s+\d{3})*\s+\/[\w.\/-]+);/', $block[1], $error);
+
+        return [
+            'index' => isset($index[1]) ? trim((string) preg_replace('/\s+/', ' ', $index[1])) : null,
+            'try_files' => trim((string) preg_replace('/\s+/', ' ', $tries[1])),
+            'error_page' => isset($error[1]) ? trim((string) preg_replace('/\s+/', ' ', $error[1])) : null,
+        ];
+    }
+
+    /**
      * The certificate a site had on the server, from the backup, when it can still serve the site: it is valid for
      * some days to come and covers every hostname of the site.
      *

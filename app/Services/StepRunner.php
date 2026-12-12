@@ -1039,7 +1039,11 @@ class StepRunner
             $copied = $progress['sites'][$site->domain] ?? throw new RuntimeException("{$site->domain} was not copied to the volume.");
             $dump = $dumps[$site->domain] ?? null;
 
-            if ($copied['files'] < $copied['source'] || $copied['files'] === 0) {
+            // A site without a single file is only accepted when it was measured that way while it was running.
+            $knownEmpty = (MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)
+                ->where('site_id', $site->id)->first()?->metaValue('measured')['files'] ?? null) === 0;
+
+            if ($copied['files'] < $copied['source'] || ($copied['files'] === 0 && ! $knownEmpty)) {
                 throw new RuntimeException("The volume holds {$copied['files']} files of {$site->domain}, the disk of the server {$copied['source']}.");
             }
 

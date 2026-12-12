@@ -737,8 +737,8 @@ test('with a volume the sites are copied on the server itself and no step needs 
     $types = MigrationStep::query()->orderBy('position')->get()->map(fn (MigrationStep $step) => $step->type->value)->all();
 
     expect($types)->toBe([
-        'capture_setup', 'backup_site',
-        'capture_setup', 'backup_site',
+        'capture_setup',
+        'capture_setup',
         'create_volume', 'take_offline', 'dump_databases', 'copy_to_volume', 'snapshot', 'remove_from_panel', 'rebuild_server', 'authorize_key', 'add_to_vito', 'wait_vito_ready', 'mount_volume',
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
@@ -753,14 +753,16 @@ test('with a volume the sites are copied on the server itself and no step needs 
 
 test('the volume is created next to the server, protected against deletion, and attached while the server keeps running', function () {
     volumePlan($this->server);
-    savedBackup($this->shop, $this->server, final: false);
+    // The sites were measured on the server when their settings were recorded: 40 GB and 2 GB.
+    offlineStep(StepType::CaptureSetup, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['measured' => ['files' => 120, 'bytes' => 40 * 1024 ** 3, 'tables' => 12]]])->save();
+    offlineStep(StepType::CaptureSetup, $this->blog)->fill(['status' => StepStatus::Done, 'meta' => ['measured' => ['files' => 40, 'bytes' => 2 * 1024 ** 3, 'tables' => 12]]])->save();
     $attachedTo = null;
     Http::fake(hetznerWithVolume($attachedTo));
 
     $this->post(route('steps.run', $step = offlineStep(StepType::CreateVolume)));
 
     expect($step->refresh())->status->toBe(StepStatus::Waiting)->metaValue('volume_id')->toBe(77);
-    Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/volumes' && $request['location'] === 'fsn1' && $request['size'] >= 10 && $request['automount'] === false && $request['format'] === 'ext4');
+    Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/volumes' && $request['location'] === 'fsn1' && $request['size'] === 58 && $request['automount'] === false && $request['format'] === 'ext4');
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/volumes/77/actions/change_protection') && $request['delete'] === true);
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/volumes/77/actions/attach') && $request['server'] === 501 && $request['automount'] === false);
 
@@ -849,7 +851,7 @@ test('the rescue system copies sites and configuration to the volume and the res
         ->and(is_file(ConfigBackup::path($this->server)))->toBeTrue();
 });
 
-test('with a volume a server is only wiped when the copy on it was checked and a second copy is on this machine', function () {
+test('with a volume a server is only wiped when the copy on it was checked, and nothing has to be on this machine', function () {
     Sleep::fake();
     volumePlan($this->server);
     $attachedTo = null;
@@ -871,14 +873,10 @@ test('with a volume a server is only wiped when the copy on it was checked and a
     expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('no checked copy on the volume')->toContain('blog.example')->not->toContain('shop.example');
 
     offlineStep(StepType::CopyToVolume)->fill(['meta' => ['copied' => ['shop.example' => ['files' => 120], 'blog.example' => ['files' => 40]]]])->save();
-    $run();
-    expect($rebuild->refresh())->status->toBe(StepStatus::Pending)->output->toContain('no second copy on this machine');
     Http::assertNotSent(fn ($request) => str_contains($request->url(), '/actions/rebuild'));
-
-    savedBackup($this->shop, $this->server, final: false);
-    savedBackup($this->blog, $this->server, final: false);
     $run();
 
+    expect(SiteBackup::manifest($this->shop, $this->server))->toBeNull();
     expect($rebuild->refresh())->status->toBe(StepStatus::Done);
     Http::assertSent(fn ($request) => $request->url() === 'https://api.hetzner.cloud/v1/servers/501/actions/rebuild');
 });
@@ -1018,3 +1016,23 @@ test('wordpress in the public folder of a site is read from there, and the web s
     // The whole directory of the site is saved, not only the public folder.
     Process::assertRan(fn ($process) => str_contains((string) $process->input, 'tar -C /sites/shop.example -cf - files'));
 });
+
+test('with a volume a site is measured and its database read while it runs, instead of a backup to this machine', function (string $facts, StepStatus $status, string $says) {
+    volumePlan($this->server);
+    Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/10' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 10, 'domain' => 'shop.example']])]);
+    Process::fake(fn ($process) => str_contains((string) $process->input, 'kilobytes=')
+        ? Process::result($facts)
+        : Process::result(json_encode(['ini' => ['memory_limit' => '512M'], 'pm' => 'static', 'children' => 20, 'modules' => []])."\n---CRONTAB---\n"));
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::CaptureSetup, $this->shop)));
+
+    expect($step->refresh())->status->toBe($status)->output->toContain($says)
+        ->and(MigrationStep::query()->where('type', StepType::BackupSite)->exists())->toBeFalse();
+
+    if ($status === StepStatus::Done) {
+        expect($step->metaValue('measured'))->toBe(['files' => 120, 'bytes' => 9 * 1024, 'tables' => 12]);
+    }
+})->with([
+    'readable' => ['files=120 kilobytes=9 tables=12', StepStatus::Done, 'database with 12 tables that can be read'],
+    'database not readable' => ['files=120 kilobytes=9 tables=0', StepStatus::Failed, 'The database of shop.example could not be read'],
+]);

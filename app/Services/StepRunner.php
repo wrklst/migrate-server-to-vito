@@ -657,13 +657,6 @@ class StepRunner
             if ($missing->isNotEmpty()) {
                 throw new StepBlocked("{$server->name} is not wiped: there is no checked copy on the volume, made after the sites went offline, for ".$missing->implode(', ').'.');
             }
-
-            // The copy on the volume is the one the sites come back from. The rehearsal on this machine is the second one.
-            $unrehearsed = $sites->reject(fn (Site $site) => SiteBackup::manifest($site, $server) !== null)->pluck('domain');
-
-            if ($unrehearsed->isNotEmpty()) {
-                throw new StepBlocked("{$server->name} is not wiped: there is no second copy on this machine of ".$unrehearsed->implode(', ').'.');
-            }
         } else {
             $missing = $sites->reject(fn (Site $site) => SiteBackup::isFinal($site, $server, $offlineSince))->pluck('domain');
 
@@ -745,6 +738,14 @@ class StepRunner
 
         $lines = [];
 
+        // With a volume no backup is rehearsed on this machine. What a rehearsal would have shown is checked here,
+        // while the site still runs: that its files can be counted and its database can be read.
+        if ($step->plan->strategy->usesVolume()) {
+            $facts = app(SiteBackup::class)->facts($server, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp), TransferScript::sitePath(Panel::SpinupWp, $site), $site, $database);
+            $step->mergeMeta(['measured' => $facts]);
+            $lines[] = 'On the server: '.number_format($facts['files']).' files ('.bytes($facts['bytes']).')'.($facts['tables'] > 0 ? ", database with {$facts['tables']} tables that can be read." : ', no database.');
+        }
+
         if ($database) {
             $lines[] = "Database {$database['name']} (user {$database['user']}, {$database['tables']} tables), found in {$database['file']}. It is created again on Vito with the same name, user and password, so the configuration of the application stays as it is.";
         }
@@ -791,7 +792,7 @@ class StepRunner
             ->whereIn('type', [StepType::CaptureSetup, StepType::BackupSite])->whereNot('status', StepStatus::Done)->with('site')->get();
 
         if ($open->isNotEmpty()) {
-            throw new StepBlocked('Record the settings and rehearse the backup of every site first. Open: '.$open->map(fn (MigrationStep $open) => $open->site->domain)->unique()->implode(', ').'.');
+            throw new StepBlocked('Record the settings'.($step->plan->strategy->usesVolume() ? '' : ' and rehearse the backup').' of every site first. Open: '.$open->map(fn (MigrationStep $open) => $open->site->domain)->unique()->implode(', ').'.');
         }
 
         $backup = app(SiteBackup::class);
@@ -927,8 +928,9 @@ class StepRunner
 
         if ($volumeId === null) {
             $sites = Site::query()->where('current_server_id', $server->id)->get();
-            $measured = $sites->sum(fn (Site $site) => SiteBackup::manifest($site, $server)['files']['bytes'] ?? 0);
-            // Room for the sites as the rehearsal measured them, their dumps, the configuration and growth since.
+            $measured = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)
+                ->whereIn('site_id', $sites->pluck('id'))->get()->sum(fn (MigrationStep $capture) => $capture->metaValue('measured')['bytes'] ?? 0);
+            // Room for the sites as they were measured when their settings were recorded, their dumps, the configuration and growth since.
             $gigabytes = max(10, (int) ceil(max($measured, (int) $server->disk_used / 2) * 1.3 / 1024 ** 3) + 3);
 
             $volume = $client->createVolume($server, 'vito-migrator-'.Str::slug($server->name), $gigabytes);

@@ -62,8 +62,9 @@ configuration archive (with certificates and password files) that the other stra
 
 Per server:
 
-1. **For every site, while everything runs**: record the settings and take the rehearsal backup to this machine, as
-   above. That backup stays as the second copy.
+1. **For every site, while everything runs**: record the settings. No backup travels to this machine. Instead the
+   site is measured on the server (number and size of its files) and its database is read once, so that a site
+   whose database cannot be dumped is found before anything goes offline.
 2. **For the server**: create the volume and attach it (the server keeps running), take the sites offline (typed
    confirmation), let every site dump its database next to its files, boot the rescue system and copy everything to
    the volume, snapshot, removal from the panel, rebuild, preparation, adding to Vito, attach the volume again.
@@ -76,8 +77,8 @@ are readable by their site user only; the volume is protected against deletion a
 is not encrypted, like the disk of the server it sits next to.
 
 A server is only wiped when the copy on the volume was checked against the server's disk (number of files of every
-site, size of every dump), the configuration archive arrived on this machine, and the rehearsal backup of every
-site is on this machine as a second copy.
+site, size of every dump) and the configuration archive arrived on this machine. The copies of the sites are the
+volume and the Hetzner snapshot of the old server; both are at Hetzner, and nothing of the sites is on this machine.
 
 The volume is billed by Hetzner from the step that creates it to the step that deletes it.
 

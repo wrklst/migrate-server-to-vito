@@ -46,7 +46,7 @@ or site typed in.
 
 | Step | How | What it does |
 | --- | --- | --- |
-| Create a Hetzner volume and attach it to the server | automatic | Sized from what the rehearsal measured, in the location of the server, formatted, protected against deletion. Attached but not mounted; the server keeps running. |
+| Create a Hetzner volume and attach it to the server | automatic | Sized from what was measured when the settings were recorded, in the location of the server, formatted, protected against deletion. Attached but not mounted; the server keeps running. |
 | Dump the database of every site on the server | automatic | Every site writes its dump next to its files as its own user. Checked for all tables and a complete end. |
 | Copy sites and configuration to the volume through the rescue system | automatic | Boots the rescue system with a clean shutdown, copies `/sites` and `/etc`, builds the configuration archive, checks the copy against the disk, fetches the archive, boots the server's own system again. Run it again while it answers "in progress". |
 | Attach the volume to the rebuilt server | automatic | Mounted read-only, for root only. |

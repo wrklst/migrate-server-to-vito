@@ -180,7 +180,10 @@ class PlanBuilder
             ];
 
             foreach ($groups[$server->id] as $site) {
-                $this->addGroup("{$site->domain}: record its settings and rehearse the backup", [StepType::CaptureSetup, StepType::BackupSite], $attributes($site, Panel::SpinupWp));
+                // With a volume nothing travels to this machine: the site is measured and its database read instead.
+                $strategy->usesVolume()
+                    ? $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, Panel::SpinupWp))
+                    : $this->addGroup("{$site->domain}: record its settings and rehearse the backup", [StepType::CaptureSetup, StepType::BackupSite], $attributes($site, Panel::SpinupWp));
             }
 
             // With a volume the last copy is made on the server itself, by the rescue system, which also reads the

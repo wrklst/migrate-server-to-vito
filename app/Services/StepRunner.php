@@ -48,7 +48,7 @@ class StepRunner
 
             // A site of some gigabytes travels for an hour. The plan says so meanwhile, instead of showing the last result.
             if ($step->type === StepType::BackupSite) {
-                $step->fill(['status' => StepStatus::Waiting, 'output' => 'Saving the site to this machine since '.now()->format('H:i').'. Large sites take up to an hour or more.'])->save();
+                $step->fill(['status' => StepStatus::Waiting, 'output' => 'Saving the site to this machine. Large sites take an hour or more; the result appears here when it is done.'])->save();
             }
 
             $output = match ($step->type) {

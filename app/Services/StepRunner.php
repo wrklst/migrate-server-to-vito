@@ -65,6 +65,7 @@ class StepRunner
                 StepType::TakeOffline => $this->takeOffline($step),
                 StepType::FinalBackup => $this->finalBackup($step),
                 StepType::RestoreSite => $this->restoreSite($step),
+                StepType::SetupBackups => implode("\n", app(VitoBackups::class)->apply($step->targetServer)),
                 StepType::CreateVolume => $this->createVolume($step),
                 StepType::DumpDatabases => $this->dumpDatabases($step),
                 StepType::CopyToVolume => $this->copyToVolume($step),

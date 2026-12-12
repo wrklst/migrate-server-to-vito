@@ -58,7 +58,7 @@ enum StepType: string
             self::TakeOffline => 'Take the sites of the server offline',
             self::FinalBackup => 'Save every site to this machine for the last time',
             self::RestoreSite => 'Restore files and database from this machine',
-            self::SetupBackups => 'Set up the backups of the sites in Vito',
+            self::SetupBackups => 'Set up daily backups of every site in Vito',
             self::CreateVolume => 'Create a Hetzner volume and attach it to the server',
             self::DumpDatabases => 'Dump the database of every site on the server',
             self::CopyToVolume => 'Copy sites and configuration to the volume through the rescue system',
@@ -72,7 +72,7 @@ enum StepType: string
      */
     public function isManual(): bool
     {
-        return in_array($this, [self::MoveInPanel, self::CopyData, self::VerifySite, self::BackupConfig, self::SetupBackups], true);
+        return in_array($this, [self::MoveInPanel, self::CopyData, self::VerifySite, self::BackupConfig], true);
     }
 
     /**

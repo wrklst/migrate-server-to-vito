@@ -10,8 +10,9 @@ The tool does what we needed so far. Known gaps:
 - **One PHP version** for every server that comes to Vito, set with the Vito connection (8.5 by default).
   Applications that need an older version have to be updated first. A newer one only works once Vito offers it and
   the package sources of the server's Ubuntu release carry it with the extensions Vito installs.
-- **Vito has no API** for backups, the Security page, automatic updates and auto deployment. The tool leaves a step
-  or a reminder for each.
+- **Vito has no API** for backups, the Security page, automatic updates and auto deployment. Backups are set up
+  through the plugin [Backup Policies](https://github.com/wrklst/vito-backup-policies); for the others the tool
+  leaves a reminder.
 - **Source controls**: a site is created from its repository only when the Vito project has a source control whose
   name is the owner of the repository. Otherwise it is created without Git and the tool says so.
 - **Public folder**: the vhost written for sites from SpinupWP serves the root of the site directory.

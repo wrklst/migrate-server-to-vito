@@ -165,7 +165,6 @@
                                                     StepType::CopyData => TransferScript::copy($step),
                                                     StepType::VerifySite => TransferScript::verify($step),
                                                     StepType::BackupConfig => \App\Services\ConfigBackup::script($step->targetServer),
-                                                    StepType::SetupBackups => TransferScript::backups($step->targetServer),
                                                 };
                                                 $rootPassword = $step->type === StepType::AuthorizeKey ? $step->sibling(StepType::RebuildServer)?->metaValue('root_password') : null;
                                             @endphp

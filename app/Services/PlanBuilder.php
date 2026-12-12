@@ -7,7 +7,6 @@ use App\Enums\PlanStrategy;
 use App\Enums\StepType;
 use App\Models\MigrationPlan;
 use App\Models\Server;
-use App\Models\SetupItem;
 use App\Models\Site;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -237,21 +236,18 @@ class PlanBuilder
     }
 
     /**
-     * Vito has no API for backups, so the plan ends with one step per server that lists the sites which had
-     * scheduled backups on their old panel, to be set up in Vito by hand.
+     * The plan ends with one step per server that gives every site on it a daily backup of its files and its
+     * database in Vito, whether it had scheduled backups on its old panel or not.
      *
      * @param  Collection<int, Collection<int, Site>>  $groups
      * @param  array<int, Server>  $homes
      */
     private function backupSteps(Collection $groups, array $homes): void
     {
-        $withBackups = SetupItem::query()->where('key', 'backups')->whereIn('site_id', $groups->flatten()->pluck('id'))->pluck('site_id');
         $started = false;
 
         foreach (collect($homes)->unique('id') as $home) {
-            $sites = $groups->filter(fn (Collection $group, int $serverId) => $homes[$serverId]->id === $home->id)->flatten()->whereIn('id', $withBackups);
-
-            if ($sites->isEmpty()) {
+            if ($groups->filter(fn (Collection $group, int $serverId) => $homes[$serverId]->id === $home->id)->flatten()->isEmpty()) {
                 continue;
             }
 

@@ -134,31 +134,6 @@ class TransferScript
     }
 
     /**
-     * What to set up on the Backups page of the server in Vito: every site that had scheduled backups, with the
-     * schedule it had.
-     */
-    public static function backups(Server $server): string
-    {
-        $sites = Site::query()->where('target_server_id', $server->id)->orderBy('domain')->get()->keyBy('id');
-        $items = SetupItem::query()->where('key', 'backups')->whereIn('site_id', $sites->keys())->get();
-
-        $lines = $items->map(function (SetupItem $item) use ($sites): string {
-            $site = $sites[$item->site_id];
-            $data = $item->data ?? [];
-            $what = implode(' and ', array_keys(array_filter(['files' => $data['files'] ?? false, 'database' => $data['database'] ?? false])));
-            $kept = collect($data['schedule'] ?? [])->map(fn ($schedule, $name) => "{$name}, kept ".($schedule['retention_period'] ?? '?').' days')->implode('; ');
-            $excluded = filled($data['paths_to_exclude'] ?? null) ? ' Excluded: '.str_replace("\n", ', ', trim($data['paths_to_exclude'])).'.' : '';
-
-            return "- {$site->domain} (user {$site->systemUser()}): {$what}; ".($kept ?: 'kept '.($data['retention_period'] ?? '?').' days').'.'.$excluded;
-        });
-
-        return "In Vito: {$server->name} → Backups. Vito has no API for backups, so they are created there by hand.\n"
-            ."Create a file backup and a database backup for each of these sites, with a storage provider of the project:\n\n"
-            .$lines->implode("\n")
-            ."\n\nOn SpinupWP they went to the bucket ".($items->first()?->data['storage_provider']['bucket'] ?? '?').'. Mark this step as done once the first backups ran.';
-    }
-
-    /**
      * The command that lets Vito log in to a freshly rebuilt server.
      */
     public static function authorizeKey(Server $server, ?string $publicKey): string

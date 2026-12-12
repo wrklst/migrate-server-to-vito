@@ -39,7 +39,7 @@ test('a plan is created from the command line with servers and project given by 
     [$exitCode, $answer] = migrator('plan:create', ['servers' => ['b', 'a'], '--project' => 'internal', '--strategy' => 'rotate']);
 
     expect($exitCode)->toBe(0)
-        ->and($answer)->vito_project->toBe('Internal')->rounds->toBe(['Free up b', 'Move everything on a to Vito', 'Move the sites parked on b to a'])
+        ->and($answer)->vito_project->toBe('Internal')->rounds->toBe(['Free up b', 'Move everything on a to Vito', 'Move the sites parked on b to a', 'Set up backups in Vito'])
         ->and(MigrationPlan::query()->sole())->vito_project_id->toBe(4)->strategy->toBe(PlanStrategy::Rotate);
 
     [$exitCode, $answer] = migrator('plan:create', ['servers' => ['a', 'b'], '--project' => 'Clients']);
@@ -65,6 +65,7 @@ test('the plan lists what can be worked on next, with commands for steps done by
         'Back up the server configuration',
         'Create site and database on the target',
         'Back up the server configuration',
+        'Set up daily backups of every site in Vito',
     ]);
 
     $backup = MigrationStep::query()->where('type', StepType::BackupConfig)->first();

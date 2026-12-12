@@ -31,7 +31,7 @@ class SetupAudit
         'basic_auth' => ['label' => 'Password protection', 'outcome' => 'The password file is taken from the configuration backup of the server and the whole site asks for it again on Vito. Without that backup the site is not set up.'],
         'git' => ['label' => 'Git deployment', 'outcome' => 'The site is created in Vito from its repository through the source control of the same owner, with the deploy script of the old panel rewritten for Vito (paths, PHP version, no sudo). Push-to-deploy has to be switched on in Vito by hand; that setting has no API.'],
         'workers' => ['label' => 'Background processes of the site', 'outcome' => 'Created as workers of the site in Vito with the last step, once the site is in place, with the same command and number of processes.'],
-        'backups' => ['label' => 'Scheduled backups', 'outcome' => 'Vito has no API for backups. The plan ends with a step that lists every site with its old schedule, to be set up in Vito by hand.'],
+        'backups' => ['label' => 'Scheduled backups', 'outcome' => 'The plan ends with a step that gives every site a daily backup of its files and its database in Vito, kept as 7 daily, 4 weekly, 12 monthly and one of every year. It needs the plugin "Backup Policies" in Vito; the old schedule and bucket are not taken over.'],
         'nginx_rules' => ['label' => 'Nginx hardening rules', 'outcome' => 'Written into the vhost on the Vito server: XML-RPC and PHP in the uploads directory are blocked where they were.'],
         'domain_redirects' => ['label' => 'Domain redirects', 'outcome' => 'Additional domains redirect to the main domain on Vito as they did. A redirect to anywhere else is not recreated.'],
         'redirect_rules' => ['label' => 'Redirect rules', 'outcome' => 'Path redirects configured in the panel are not recreated.'],
@@ -82,7 +82,7 @@ class SetupAudit
         }
 
         if (($data['backups']['files'] ?? false) || ($data['backups']['database'] ?? false)) {
-            $items[] = $this->item('backups', SetupSupport::Manual, sprintf(
+            $items[] = $this->item('backups', SetupSupport::Automatic, sprintf(
                 '%s, kept %s days, bucket %s',
                 implode(' and ', array_keys(array_filter(['files' => $data['backups']['files'] ?? false, 'database' => $data['backups']['database'] ?? false]))),
                 $data['backups']['retention_period'] ?? '?',

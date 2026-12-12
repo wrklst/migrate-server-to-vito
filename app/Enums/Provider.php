@@ -63,6 +63,7 @@ enum Provider: string
                 ['key' => 'token', 'label' => 'API key', 'type' => 'password', 'secret' => true, 'required' => true, 'help' => 'Read & write API key.'],
                 ['key' => 'ssh_user', 'label' => 'SSH user on Vito servers', 'type' => 'text', 'default' => 'vito', 'help' => 'The user your own key is authorized for on servers managed by Vito. It needs sudo to put site files in place.'],
                 ['key' => 'php_version', 'label' => 'PHP version on Vito servers', 'type' => 'text', 'default' => '8.5', 'help' => 'Installed on every rebuilt server; every site runs on it. Only a version your Vito offers and the Ubuntu release of the server has packages for.'],
+                ['key' => 'backup_storage', 'label' => 'Storage provider for backups', 'type' => 'text', 'help' => 'ID or name of the storage provider in Vito that backups of the sites go to. Not needed when the project has only one. Backups need the plugin "Backup Policies" in Vito.'],
                 ['key' => 'public_key', 'label' => 'Vito public SSH key', 'type' => 'textarea', 'help' => 'Shown in Vito when adding a custom server. It is put into the command that authorizes Vito on a rebuilt server.'],
             ],
         };

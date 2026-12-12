@@ -40,7 +40,7 @@ or site typed in.
 | ⚠ Take the sites of the server offline | automatic | WordPress sites answer "briefly unavailable" from here on. Refuses until every site was recorded and rehearsed. |
 | Save every site to this machine for the last time | automatic | One site per run; run it again until all are saved. |
 | Restore files and database from this machine | automatic | Waits for Vito to finish creating the site, uploads the archives, puts them in place, checks the numbers. |
-| Set up the backups of the sites in Vito | by hand | The last step of a plan: lists every site that had scheduled backups with its old schedule. Vito has no API for backups. |
+| Set up daily backups of every site in Vito | automatic | The last step of a plan: gives every site of the server a daily backup of its files and its database, kept as 7 daily, 4 weekly, 12 monthly and one of every year. Needs the plugin [Backup Policies](https://github.com/wrklst/vito-backup-policies) in Vito, whose own API has nothing for backups, and a storage provider in the Vito project. |
 
 ## Parking the sites on a Hetzner volume (`offline_volume`)
 

@@ -15,7 +15,6 @@ use App\Services\ConfigBackup;
 use App\Services\PlanBuilder;
 use App\Services\SetupAudit;
 use App\Services\SiteBackup;
-use App\Services\TransferScript;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -102,10 +101,11 @@ test('a server is rebuilt where it stands: settings and a rehearsal first, then 
         'backup_config', 'take_offline', 'final_backup', 'snapshot', 'remove_from_panel', 'rebuild_server', 'authorize_key', 'add_to_vito', 'wait_vito_ready',
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+        'setup_backups',
     ])
         ->and($types)->not->toContain('switch_dns')->not->toContain('verify_empty')
         ->and($this->shop->refresh()->target_server_id)->toBe($this->server->id)
-        ->and($this->plan->steps()->get()->pluck('round_title')->unique()->all())->toBe(['Rebuild solo in place']);
+        ->and($this->plan->steps()->get()->pluck('round_title')->unique()->values()->all())->toBe(['Rebuild solo in place', 'Set up backups in Vito']);
 });
 
 test('one spinupwp server is enough, a parking server or a forge server is refused', function () {
@@ -486,7 +486,7 @@ function applicationPlan(Server $server): Site
     return $app;
 }
 
-test('sites that are not wordpress are set up like the others, and backups end the plan as a step done by hand', function () {
+test('sites that are not wordpress are set up like the others, and a step for backups ends the plan', function () {
     $app = applicationPlan($this->server);
 
     expect(MigrationStep::query()->where('site_id', $app->id)->orderBy('position')->get()->map(fn ($step) => $step->type->value)->all())
@@ -495,13 +495,42 @@ test('sites that are not wordpress are set up like the others, and backups end t
     $last = MigrationStep::query()->orderByDesc('position')->first();
 
     expect($last)->type->toBe(StepType::SetupBackups)->round_title->toBe('Set up backups in Vito')
-        ->and($last->type->isManual())->toBeTrue();
+        ->and($last->type->isManual())->toBeFalse();
 
     $this->get(route('plan.show'))->assertOk();
+});
 
-    expect(TransferScript::backups($this->server))
-        ->toContain('- app.example (user appuser): files and database; daily, kept 3 days; monthly, kept 120 days. Excluded: node_modules, /files/vendor.')
-        ->toContain('bucket old-bucket');
+test('every site of a server gets its backups through the plugin, with the database it was created with', function () {
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'database' => 'shop_db']])->save();
+    Http::fake([
+        'vito.test/api/projects/3/storage-providers*' => Http::response(['data' => [['id' => 4, 'provider' => 's3', 'profile' => 'offsite']]]),
+        'vito.test/api/projects/3/servers/40/backup-policies/sites/*' => fn ($request) => Http::response(['backups' => [
+            ['id' => 1, 'type' => 'file', 'created' => true, 'interval' => '37 1 * * *', 'keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'],
+            ['id' => 2, 'type' => 'database', 'created' => true, 'interval' => '7 1 * * *', 'keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'],
+        ], 'notes' => str_ends_with($request->url(), '/10') ? ['No database named blog is known to Vito on this server, so only the files are backed up.'] : []]),
+        'vito.test/api/projects/3/servers/40/backup-policies' => Http::response(['data' => []]),
+        'vito.test/api/projects/3/servers/40/sites*' => Http::response(['data' => [['id' => 9, 'domain' => 'shop.example'], ['id' => 10, 'domain' => 'blog.example']]]),
+    ]);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::SetupBackups)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('shop.example: file backup #1 created and started (37 1 * * *), database backup #2 created and started')
+        ->toContain('Keeps 7 daily, 4 weekly, 12 monthly, one of every year.')->toContain('! No database named blog')->toContain('Storage provider: #4 offsite');
+
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/9') && $request['storage'] === 4 && $request['database'] === 'shop_db' && $request['daily'] === 7 && $request['weekly'] === 4 && $request['monthly'] === 12 && ! isset($request['yearly']));
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/10') && ! isset($request['database']));
+});
+
+test('without the plugin in vito, or with several storage providers to choose from, no backup is set up blindly', function () {
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    Http::fake(['vito.test/api/projects/3/servers/40/backup-policies' => Http::response(['message' => 'The route could not be found.'], 404), 'vito.test/*' => Http::response(['data' => []])]);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::SetupBackups)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('The plugin "Backup Policies" is not installed in Vito');
+    Http::assertNotSent(fn ($request) => $request->method() === 'POST');
 });
 
 test('the database of an application is found in its configuration and settles what spinupwp does not tell', function () {
@@ -713,6 +742,7 @@ test('with a volume the sites are copied on the server itself and no step needs 
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
         'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
         'remove_volume',
+        'setup_backups',
     ])->and(StepType::RemoveVolume->isDestructive())->toBeTrue();
 
     $elsewhere = Server::factory()->create(['name' => 'elsewhere', 'hetzner_id' => null]);

@@ -182,7 +182,7 @@ test('the setup of a spinupwp site is recorded with what is and is not carried o
 
     // Backups cannot be created through Vito's API; they become a step of the plan instead of holding the site back.
     expect(SetupItem::query()->whereNotNull('site_id')->blocking()->pluck('key')->all())->toBe(['disabled'])
-        ->and(SetupItem::query()->firstWhere('key', 'backups')->support->value)->toBe('manual')
+        ->and(SetupItem::query()->firstWhere('key', 'backups')->support->value)->toBe('automatic')
         ->and(SetupItem::query()->firstWhere('key', 'cron')->data['jobs'][0]['expression'])->toBe('*/5 * * * *')
         ->and(SetupItem::query()->firstWhere('key', 'database_server')->detail)->toBe('mysql-8.0 → mysql 8.4 on Vito');
 
@@ -192,7 +192,7 @@ test('the setup of a spinupwp site is recorded with what is and is not carried o
 
     expect(SetupItem::query()->blocking()->count())->toBe(0);
 
-    $this->get(route('setup.index'))->assertOk()->assertSee('Nginx page cache')->assertSee('Taken on by hand')->assertSee('Scheduled backups')->assertSee('to be set up in Vito by hand');
+    $this->get(route('setup.index'))->assertOk()->assertSee('Nginx page cache')->assertSee('Taken on by hand')->assertSee('Scheduled backups')->assertSee('7 daily, 4 weekly, 12 monthly');
 });
 
 test('a provider that fails does not stop the others', function () {

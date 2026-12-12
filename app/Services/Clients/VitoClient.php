@@ -5,6 +5,7 @@ namespace App\Services\Clients;
 use App\Enums\Provider;
 use App\Models\Server;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use RuntimeException;
 
@@ -108,6 +109,42 @@ class VitoClient extends ApiClient
     public function sourceControls(int $projectId): array
     {
         return $this->paginate($this->project($projectId), 'source-controls');
+    }
+
+    /**
+     * The storage providers backups of the project can go to.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function storageProviders(int $projectId): array
+    {
+        return $this->paginate($this->project($projectId), 'storage-providers');
+    }
+
+    /**
+     * The backups of a server with their retention, as the plugin "Backup Policies" reports them. Null when the
+     * plugin is not installed in Vito, whose own API has nothing for backups.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    public function backups(Server $server): ?array
+    {
+        try {
+            return $this->forServer($server)->get('backup-policies')->throw()->json('data', []);
+        } catch (RequestException $exception) {
+            return $exception->response->status() === 404 ? null : throw $exception;
+        }
+    }
+
+    /**
+     * Give a site a daily backup of its files and of its database, kept by the policy of the plugin.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array{backups: list<array<string, mixed>>, notes: list<string>}
+     */
+    public function backUpSite(Server $server, int $siteId, array $payload): array
+    {
+        return $this->forServer($server)->post("backup-policies/sites/{$siteId}", $payload)->throw()->json();
     }
 
     /**

@@ -103,7 +103,6 @@ abstract class MigratorCommand extends Command
                 StepType::CopyData => TransferScript::copy($step),
                 StepType::VerifySite => TransferScript::verify($step),
                 StepType::BackupConfig => ConfigBackup::script($step->targetServer),
-                StepType::SetupBackups => TransferScript::backups($step->targetServer),
                 default => null,
             };
 

@@ -45,6 +45,7 @@ class VitoSiteSetup
     {
         $user = $site->systemUser();
         $path = TransferScript::sitePath(Panel::Vito, $site, $path);
+        $root = TransferScript::webRoot(Panel::Vito, $site, $path);
         $probe ??= $this->probe($site, $source);
         $cache = SetupItem::query()->where('site_id', $site->id)->where('key', 'page_cache')->value('data');
         $rules = SetupItem::query()->where('site_id', $site->id)->where('key', 'nginx_rules')->value('data') ?? [];
@@ -71,12 +72,12 @@ class VitoSiteSetup
         $certificates = "/etc/letsencrypt/live/{$site->domain}";
 
         if ($inPlace) {
-            [$certificates, $lines[]] = $this->certificateInPlace($site, $source, $target, $path);
+            [$certificates, $lines[]] = $this->certificateInPlace($site, $source, $target, $root);
         } else {
             $lines[] = $this->ensureCertificate($site, $target);
         }
 
-        $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $path, $php, $cache, $rules, $probe, $certificates, $protected)."\nVHOST\nnginx -t && systemctl reload nginx");
+        $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $root, $php, $cache, $rules, $probe, $certificates, $protected)."\nVHOST\nnginx -t && systemctl reload nginx");
         $lines[] = 'Nginx vhost written: HTTPS, redirects from HTTP and from the additional domains'
             .(($rules['xmlrpc_protected'] ?? false) ? ', XML-RPC blocked' : '')
             .(($rules['uploads_directory_protected'] ?? false) ? ', no PHP in the uploads directory' : '')
@@ -85,7 +86,7 @@ class VitoSiteSetup
         // The site is up with the certificate it had on SpinupWP. Its replacement is asked for now that the vhost
         // answers the challenge; if that does not work yet, the last step asks again.
         if (str_starts_with($certificates, self::CARRIED_OVER)) {
-            $lines[] = $this->replaceCarriedOverCertificate($site, $target, $path)
+            $lines[] = $this->replaceCarriedOverCertificate($site, $target, $root)
                 ?? '! A new certificate could not be issued yet. The site keeps running on the one from SpinupWP; the last step asks for it again.';
         }
 
@@ -110,7 +111,7 @@ class VitoSiteSetup
             $user = $site->systemUser();
 
             if (trim($this->root($target, '[ -d '.self::CARRIED_OVER."/{$site->domain} ] && echo carried || echo own")) === 'carried'
-                && $this->replaceCarriedOverCertificate($site, $target, $path) === null) {
+                && $this->replaceCarriedOverCertificate($site, $target, TransferScript::webRoot(Panel::Vito, $site, $path)) === null) {
                 throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $site->hostnames()).'. The site runs on the certificate it had on SpinupWP, which does not renew. '
                     .Str::limit($this->root($target, "tail -n 6 /root/certbot-{$site->domain}.log 2>/dev/null || true"), 400));
             }
@@ -126,7 +127,7 @@ class VitoSiteSetup
         }
 
         $user = $site->systemUser();
-        $path = TransferScript::sitePath(Panel::Vito, $site, $path);
+        $path = TransferScript::webRoot(Panel::Vito, $site, $path);
         $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
 
         $this->root($target, <<<BASH
@@ -194,6 +195,7 @@ class VitoSiteSetup
         $children = max(5, (int) $probe['children']);
         $modules = implode(' ', array_map(fn (string $module) => "php{$php}-".str_replace('_', '-', $module), array_filter($probe['modules'], fn (string $module) => preg_match('/^[a-z0-9_]+$/', $module) === 1)));
         $oldPath = "/sites/{$site->domain}/files";
+        $root = TransferScript::webRoot(Panel::Vito, $site, $path);
         $crontab = str_replace([$oldPath.'/', $oldPath, "/sites/{$site->domain}"], [$path.'/', $path, "/home/{$user}"], $probe['crontab']);
         $crontab = preg_replace('#\bphp8\.\d\b#', "php{$php}", $crontab);
         $cacheConf = $cache ? $this->cacheConf($user, $cache) : '';
@@ -243,10 +245,10 @@ class VitoSiteSetup
         CRON
         [ -s /root/{$user}.crontab ] || rm -f /root/{$user}.crontab
 
-        if [ -f {$path}/wp-config.php ] && ! grep -q SPINUPWP_CACHE_PATH {$path}/wp-config.php; then
-            sed -i "0,/^define( *'WP_CACHE'/s||define( 'SPINUPWP_CACHE_PATH', '/home/{$user}/cache' );\\n&|" {$path}/wp-config.php
+        if [ -f {$root}/wp-config.php ] && ! grep -q SPINUPWP_CACHE_PATH {$root}/wp-config.php; then
+            sed -i "0,/^define( *'WP_CACHE'/s||define( 'SPINUPWP_CACHE_PATH', '/home/{$user}/cache' );\\n&|" {$root}/wp-config.php
         fi
-        [ -d {$path}/wp-content ] && install -d -o {$user} -g {$user} {$path}/wp-content/mu-plugins && install -o {$user} -g {$user} -m 644 /home/{$user}/vito-mu/vito-page-cache-purge.php {$path}/wp-content/mu-plugins/
+        [ -d {$root}/wp-content ] && install -d -o {$user} -g {$user} {$root}/wp-content/mu-plugins && install -o {$user} -g {$user} -m 644 /home/{$user}/vito-mu/vito-page-cache-purge.php {$root}/wp-content/mu-plugins/
         true
         BASH;
     }

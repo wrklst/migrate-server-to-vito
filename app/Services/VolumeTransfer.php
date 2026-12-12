@@ -50,11 +50,12 @@ class VolumeTransfer
 
         $path = TransferScript::sitePath(Panel::SpinupWp, $site);
         $file = dirname($path).'/'.self::DUMP;
+        $wordpress = TransferScript::webRoot(Panel::SpinupWp, $site);
         $export = $site->is_wordpress
-            ? "cd {$path} && wp db export - --single-transaction --skip-plugins --skip-themes"
+            ? "cd {$wordpress} && wp db export - --single-transaction --skip-plugins --skip-themes"
             : SiteBackup::mysql('mysqldump --single-transaction --no-tablespaces', $database).' '.escapeshellarg($database['name']);
         $count = $site->is_wordpress
-            ? "cd {$path} && wp db tables --all-tables --skip-plugins --skip-themes 2>/dev/null | wc -l | tr -d ' '"
+            ? "cd {$wordpress} && wp db tables --all-tables --skip-plugins --skip-themes 2>/dev/null | wc -l | tr -d ' '"
             : SiteBackup::mysql('mysql -N', $database).' '.escapeshellarg($database['name'])." -e 'SHOW TABLES' 2>/dev/null | wc -l | tr -d ' '";
 
         $script = <<<BASH

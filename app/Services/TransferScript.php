@@ -30,6 +30,17 @@ class TransferScript
     }
 
     /**
+     * The directory the web server answers from: the directory of the site, or the public folder inside it.
+     * WordPress lives there, and WP-CLI only finds it from there or from below.
+     */
+    public static function webRoot(Panel $panel, Site $site, ?string $knownPath = null): string
+    {
+        $folder = trim((string) $site->public_folder, '/');
+
+        return self::sitePath($panel, $site, $knownPath).($folder === '' || str_contains($folder, '..') ? '' : "/{$folder}");
+    }
+
+    /**
      * The user to log in with over SSH on a server of the given panel, for work that needs sudo.
      *
      * SpinupWP and Forge do not allow root logins: SpinupWP has a sudo user next to one user per site,

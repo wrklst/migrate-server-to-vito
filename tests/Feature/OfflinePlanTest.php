@@ -15,6 +15,7 @@ use App\Services\ConfigBackup;
 use App\Services\PlanBuilder;
 use App\Services\SetupAudit;
 use App\Services\SiteBackup;
+use App\Services\TransferScript;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -984,4 +985,36 @@ test('the plan page shows what each destructive step of a volume plan does', fun
     offlineFinish(StepType::CaptureSetup, StepType::BackupSite, StepType::CreateVolume);
 
     $this->get(route('plan.show'))->assertOk()->assertSee('Puts every WordPress site on '.$this->server->name.' into maintenance mode');
+});
+
+test('wordpress in the public folder of a site is read from there, and the web server answers from there on vito', function () {
+    $this->shop->update(['public_folder' => '/public/']);
+
+    Process::fake(function ($process) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('z', 300));
+        }
+
+        return match (true) {
+            str_contains((string) $process->input, 'kilobytes=') => Process::result('files=120 kilobytes=9 tables=12'),
+            str_contains($command, 'grep -c "^CREATE TABLE"') => Process::result('12'),
+            str_contains($command, 'tail -c 300') => Process::result('-- Dump completed on 2026-12-11'),
+            str_contains($command, 'tar -tzf') => Process::result('120'),
+            default => Process::result(''),
+        };
+    });
+    offlineFinish(StepType::CaptureSetup);
+
+    $this->post(route('steps.run', $step = offlineStep(StepType::BackupSite, $this->shop)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->and(TransferScript::webRoot(Panel::Vito, $this->shop->refresh(), '/home/shop/shop.example'))->toBe('/home/shop/shop.example/public')
+        ->and(TransferScript::webRoot(Panel::Vito, $this->blog, '/home/blog/blog.example'))->toBe('/home/blog/blog.example');
+
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'cd /sites/shop.example/files/public && wp db tables'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'cd /sites/shop.example/files/public && wp db export'));
+    // The whole directory of the site is saved, not only the public folder.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'tar -C /sites/shop.example -cf - files'));
 });

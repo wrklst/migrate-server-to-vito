@@ -100,7 +100,7 @@ class SiteBackup
         if ($facts['tables'] > 0) {
             $file = "{$directory}/db.sql.gz";
             $export = $site->is_wordpress
-                ? "cd {$path} && wp db export - --single-transaction --skip-plugins --skip-themes"
+                ? 'cd '.TransferScript::webRoot(Panel::SpinupWp, $site).' && wp db export - --single-transaction --skip-plugins --skip-themes'
                 : self::mysql('mysqldump --single-transaction --no-tablespaces', $credentials).' '.escapeshellarg($credentials['name']);
 
             $this->download($ssh, "set -o pipefail\n{$export} | gzip -c", $file);
@@ -120,7 +120,7 @@ class SiteBackup
         // tar answers 1 when a file changed while it was read, which a running site does all the time.
         $this->download($ssh, "tar -C {$root} -cf - {$folder} | gzip -1; s=\${PIPESTATUS[0]}; [ \$s -le 1 ]", $file);
 
-        $entries = (int) trim(Process::timeout(7200)->run(['bash', '-c', 'set -o pipefail; tar -tzf '.escapeshellarg($file).' | grep -cv "/$"'])->throw()->output());
+        $entries = (int) trim(Process::timeout(7200)->run(['bash', '-c', 'set -o pipefail; tar -tzf '.escapeshellarg($file).' | { grep -cv "/$" || [ $? -eq 1 ]; }'])->throw()->output());
 
         // A running site gains and loses files while it is saved. Once it is offline, nothing may be missing.
         if ($final ? $entries < $facts['files'] : $entries < $facts['files'] * 0.98) {
@@ -246,7 +246,7 @@ class SiteBackup
             return "{$site->domain} is not a WordPress site and stays reachable until the server is rebuilt. Changes made until then are not in the backup.";
         }
 
-        $path = TransferScript::sitePath(Panel::SpinupWp, $site);
+        $path = TransferScript::webRoot(Panel::SpinupWp, $site);
         $script = "cd {$path} && D=\$(wp eval 'echo ABSPATH;' --skip-plugins --skip-themes) && [ -d \"\$D\" ]"
             ." && printf '<?php \$upgrading = time(); // Vito migrator: offline for the move to Vito\\n' > \"\$D/.maintenance\" && echo offline";
 
@@ -268,7 +268,7 @@ class SiteBackup
     public function facts(Server $server, string $user, string $path, Site $site, ?array $database = null): array
     {
         $tables = match (true) {
-            $site->is_wordpress => "\$(cd {$path} && wp db tables --all-tables --skip-plugins --skip-themes 2>/dev/null | wc -l | tr -d ' ')",
+            $site->is_wordpress => '$(cd '.TransferScript::webRoot(Panel::SpinupWp, $site)." && wp db tables --all-tables --skip-plugins --skip-themes 2>/dev/null | wc -l | tr -d ' ')",
             $database !== null => '$('.self::mysql('mysql -N', $database).' '.escapeshellarg($database['name'])." -e 'SHOW TABLES' 2>/dev/null | wc -l | tr -d ' ')",
             default => '0',
         };

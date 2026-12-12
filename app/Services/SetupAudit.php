@@ -57,9 +57,11 @@ class SetupAudit
 
         if ($data['cron']['enabled'] ?? false) {
             $interval = max(1, (int) ($data['cron']['interval'] ?? 5));
+            $folder = trim((string) ($data['public_folder'] ?? $site->public_folder), '/');
+            $folder = $folder === '' ? '' : "/{$folder}";
 
             $items[] = $this->item('cron', SetupSupport::Automatic, "WordPress cron every {$interval} minutes", [
-                'jobs' => [['command' => 'php {path}/wp-cron.php > /dev/null 2>&1', 'expression' => "*/{$interval} * * * *"]],
+                'jobs' => [['command' => "php {path}{$folder}/wp-cron.php > /dev/null 2>&1", 'expression' => "*/{$interval} * * * *"]],
             ]);
         }
 

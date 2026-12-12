@@ -40,7 +40,7 @@ class ReleaseDeployment
     /**
      * Read from the running site which commit it is on and which of its files belong to the installation.
      *
-     * @return array{commit: string, shared: list<string>}|null Null when the site is no checkout of a repository.
+     * @return array{commit: string, shared: list<string>, refused: list<string>}|null Null when the site is no checkout of a repository.
      */
     public function inspect(Server $server, Site $site): ?array
     {
@@ -57,6 +57,8 @@ class ReleaseDeployment
         git ls-files
         echo '---IGNORE---'
         cat .gitignore 2>/dev/null || true
+        echo '---LOCK---'
+        cat composer.lock 2>/dev/null || true
         BASH;
 
         $user = $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
@@ -67,13 +69,17 @@ class ReleaseDeployment
         }
 
         if (preg_match('/^commit=([a-f0-9]{40})$/m', $output, $commit) !== 1
-            || preg_match('/---OTHER---\n(.*)---TRACKED---\n(.*)---IGNORE---\n(.*)$/s', $output, $parts) !== 1) {
+            || preg_match('/---OTHER---\n(.*)---TRACKED---\n(.*)---IGNORE---\n(.*)---LOCK---\n(.*)$/s', $output, $parts) !== 1) {
             throw new RuntimeException("The repository of {$site->domain} could not be read on {$server->name}.");
         }
 
         $lines = fn (string $text): array => array_values(array_filter(array_map('trim', explode("\n", $text)), fn (string $line) => $line !== ''));
 
-        return ['commit' => $commit[1], 'shared' => self::shared($lines($parts[1]), $lines($parts[2]), $lines($parts[3]))];
+        return [
+            'commit' => $commit[1],
+            'shared' => self::shared($lines($parts[1]), $lines($parts[2]), $lines($parts[3])),
+            'refused' => self::refusedBy($parts[4], VitoServices::phpVersion()),
+        ];
     }
 
     /**
@@ -139,6 +145,65 @@ class ReleaseDeployment
     }
 
     /**
+     * The packages of a composer.lock that do not allow the PHP version of the new server. `composer install` stops
+     * on them, so no deployment gets through until the repository was updated.
+     *
+     * @return list<string>
+     */
+    public static function refusedBy(string $lock, string $php): array
+    {
+        $packages = json_decode($lock, true)['packages'] ?? [];
+        $version = array_map('intval', explode('.', $php.'.0.0'));
+        $number = fn (array $parts): int => ($parts[0] ?? 0) * 1_000_000 + ($parts[1] ?? 0) * 1_000 + ($parts[2] ?? 0);
+        $running = $number([$version[0], $version[1], 99]);
+
+        $allows = function (string $constraint) use ($number, $running, $version): bool {
+            $constraint = trim($constraint);
+
+            if (preg_match('/^(\^|~|>=|<=|>|<|=|!=)?\s*v?(\d+)(?:\.(\d+|\*|x))?(?:\.(\d+|\*|x))?/', $constraint, $found) !== 1) {
+                return true;
+            }
+
+            [$operator, $major, $minor, $patch] = [$found[1] ?? '', (int) $found[2], $found[3] ?? null, $found[4] ?? null];
+            $wildcard = fn (?string $part): bool => $part === null || $part === '*' || $part === 'x';
+            $lower = $number([$major, $wildcard($minor) ? 0 : (int) $minor, $wildcard($patch) ? 0 : (int) $patch]);
+
+            return match ($operator) {
+                '^' => $running >= $lower && $version[0] === $major,
+                // ~8.2 allows every 8.x from 8.2 on; ~8.2.0 only 8.2.x.
+                '~' => $running >= $lower && $version[0] === $major && ($wildcard($patch) || $version[1] === (int) $minor),
+                '>=' => $running >= $lower,
+                '>' => $running > $lower,
+                '<' => $number([$version[0], $version[1], 0]) < $lower,
+                '<=' => $number([$version[0], $version[1], 0]) <= $lower,
+                '!=' => true,
+                default => $version[0] === $major && ($wildcard($minor) || $version[1] === (int) $minor),
+            };
+        };
+
+        $refused = [];
+
+        foreach ($packages as $package) {
+            $constraint = $package['require']['php'] ?? null;
+
+            if (! is_string($constraint)) {
+                continue;
+            }
+
+            // Alternatives are separated by ||, and every part of an alternative has to hold.
+            $allowed = collect(preg_split('/\s*\|\|?\s*/', $constraint))->contains(
+                fn (string $alternative) => collect(preg_split('/\s*,\s*|\s+(?=[\^~<>=!\d])/', trim($alternative)))->filter()->every($allows)
+            );
+
+            if (! $allowed) {
+                $refused[] = "{$package['name']} {$package['version']} (php {$constraint})";
+            }
+        }
+
+        return $refused;
+    }
+
+    /**
      * The directory the web server answers from, given the directory of the site in Vito.
      */
     public static function current(string $path): string
@@ -175,6 +240,8 @@ class ReleaseDeployment
         cd "\$SITE_PATH"
         git fetch origin "\$BRANCH"
         mkdir -p "\$RELEASE" "\$BASE/shared"
+        # A release that could not be built is not kept.
+        trap 'rm -rf "\$RELEASE"' ERR
         git archive "origin/\$BRANCH" | tar -x -C "\$RELEASE"
 
         # What belongs to this installation and not to the repository.

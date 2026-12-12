@@ -82,6 +82,29 @@ volume and the Hetzner snapshot of the old server; both are at Hetzner, and noth
 
 The volume is billed by Hetzner from the step that creates it to the step that deletes it.
 
+## Sites that are deployed from a repository
+
+A site SpinupWP deployed from Git comes to Vito with releases, so that a push never serves a half-updated
+application. Vito creates the site from the repository; inside its directory the tool keeps
+
+- `.deploy/releases/<time>`: one directory per deployment,
+- `.deploy/shared`: what belongs to the installation and not to the repository,
+- `.deploy/current`: a link to the live release, which the web server answers from.
+
+Which paths are shared is read from the running site while its settings are recorded: everything Git does not track
+there, apart from `vendor` and `node_modules`. A file next to tracked code (a configuration file) is shared as a
+file; a file in a directory the repository only holds open (caches, logs, uploads) makes the whole directory shared.
+The step prints the list. Sites from the same repository may differ in these files; each keeps its own.
+
+The files the site had become the first release, so it comes back exactly as it ran. The deployment script in Vito
+fetches the branch, unpacks it into a new release, links the shared paths, runs the commands the site had in
+SpinupWP (`composer install`, `npm install` …) and only then switches the link; the last five releases stay. A
+deployment that fails leaves the live release untouched. Node.js is installed for the site when its commands use it.
+
+Two things stay with a person: auto deployment (push to deploy) is switched on per site in Vito, which has no API for
+it, and packages that do not allow the PHP version of the new server have to be updated in the repository. The step
+that records the settings names such packages.
+
 ## How long the local backup takes
 
 How long sites are offline with `offline` depends mostly on their size and on your connection, because the last backup comes down

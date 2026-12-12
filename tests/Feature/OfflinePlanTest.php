@@ -540,7 +540,7 @@ test('the database of an application is found in its configuration and settles w
     Http::fake(['api.spinupwp.app/v1/ssh-keys*' => Http::response(['data' => [['id' => 7, 'name' => 'This machine', 'publickey' => 'ssh-ed25519 AAAATESTKEY someone@elsewhere']]]), 'api.spinupwp.app/v1/sites/12' => Http::response(['data' => ['user_auth' => 'publickey', 'ssh_keys' => [['id' => 7, 'name' => 'This machine']], 'id' => 12, 'domain' => 'app.example', 'database' => ['id' => 77], 'git' => ['repo' => 'git@github.com:acme/callmonitor.git', 'branch' => 'main']]])]);
     Process::fake(fn ($process) => match (true) {
         str_contains((string) $process->input, 'DISCOVER') => Process::result("\n".json_encode(['database' => ['name' => 'cti', 'user' => 'cti_user', 'password' => "p'w\"1", 'host' => '127.0.0.1', 'tables' => 9, 'file' => 'app/Config.php']])),
-        str_contains((string) $process->input, '---OTHER---') => Process::result("commit=6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---OTHER---\napp/Config.php\ncache/users.cache\nnode_modules/\nvendor/\n---TRACKED---\napp/Utils.php\ncache/.htaccess\nlog/index.php\nindex.php\n---IGNORE---\n/app/Config.php\n/vendor\n/log/*.log\n"),
+        str_contains((string) $process->input, '---OTHER---') => Process::result("commit=6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---OTHER---\napp/Config.php\ncache/users.cache\nnode_modules/\nvendor/\n---TRACKED---\napp/Utils.php\ncache/.htaccess\nlog/index.php\nindex.php\n---IGNORE---\n/app/Config.php\n/vendor\n/log/*.log\n---LOCK---\n".json_encode(['packages' => [['name' => 'lcobucci/jwt', 'version' => '5.5.0', 'require' => ['php' => '~8.2.0 || ~8.3.0 || ~8.4.0']]]])),
         default => Process::result(json_encode(['ini' => ['memory_limit' => '256M'], 'pm' => 'dynamic', 'children' => 5, 'modules' => []])."\n---CRONTAB---\n"),
     });
 
@@ -548,7 +548,8 @@ test('the database of an application is found in its configuration and settles w
 
     expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Database cti (user cti_user, 9 tables), found in app/Config.php')
         ->output->toContain('at commit 6172332')->toContain('Kept across deployments, because Git does not track them here: app/Config.php, cache/, log/.')
-        ->and($step->metaValue('release'))->toBe(['commit' => '6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'shared' => ['app/Config.php', 'cache/', 'log/']])
+        ->and($step->metaValue('release'))->toBe(['commit' => '6172332aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'shared' => ['app/Config.php', 'cache/', 'log/'], 'refused' => ['lcobucci/jwt 5.5.0 (php ~8.2.0 || ~8.3.0 || ~8.4.0)']])
+        ->and($step->output)->toContain('! `composer install` will stop on PHP 8.5 because of lcobucci/jwt 5.5.0')
         ->and($step->metaValue('database'))->toMatchArray(['name' => 'cti', 'user' => 'cti_user'])
         ->and($app->refresh()->database_name)->toBe('cti')
         ->and(SetupItem::query()->where('site_id', $app->id)->blocking()->count())->toBe(0);
@@ -1132,3 +1133,23 @@ test('a site from a repository comes to vito with releases: its old files are th
     Process::assertRan(fn ($process) => str_contains((string) $process->input, '5 8 * * * /usr/bin/php8.5 /home/appuser/app.example/.deploy/current/update.php --token=t')
         && str_contains((string) $process->input, 'cd /home/appuser/app.example/.deploy/current && php update_pt.php'));
 });
+
+test('packages that do not allow the php version of the new server are named before the move', function (string $constraint, bool $refused) {
+    $lock = json_encode(['packages' => [['name' => 'acme/pkg', 'version' => '1.0.0', 'require' => ['php' => $constraint, 'ext-json' => '*']], ['name' => 'acme/free', 'version' => '2.0.0']]]);
+
+    expect(ReleaseDeployment::refusedBy($lock, '8.5') !== [])->toBe($refused);
+})->with([
+    ['~8.2.0 || ~8.3.0 || ~8.4.0', true],
+    ['~8.2.0 || ~8.3.0 || ~8.4.0 || ~8.5.0', false],
+    ['^8.1', false],
+    ['^7.4 || ^8.0', false],
+    ['^7.4|^8.0', false],
+    ['>=8.1', false],
+    ['>=8.1 <8.5', true],
+    ['>=8.1, <8.6', false],
+    ['~8.2', false],
+    ['8.4.*', true],
+    ['^7.2', true],
+    ['>=5.3.0', false],
+    ['*', false],
+]);

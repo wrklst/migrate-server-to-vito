@@ -770,6 +770,10 @@ class StepRunner
             if ($release !== null) {
                 $lines[] = 'Deployed from its repository, at commit '.substr($release['commit'], 0, 7).'. On Vito every deployment gets its own release directory and goes live by switching a link.';
                 $lines[] = 'Kept across deployments, because Git does not track them here: '.($release['shared'] === [] ? 'nothing' : implode(', ', $release['shared'])).'.';
+
+                if ($release['refused'] !== []) {
+                    $lines[] = '! `composer install` will stop on PHP '.VitoServices::phpVersion().' because of '.implode(', ', $release['refused']).'. The site comes over with the dependencies it has and runs, but no deployment gets through until these packages were updated in the repository.';
+                }
             }
         }
 

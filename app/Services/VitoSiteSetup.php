@@ -210,6 +210,11 @@ class VitoSiteSetup
         // SpinupWP gives every site user its own `php` and starts cron in the directory above the files.
         $crontab = str_replace(['~/.local/bin/php ', ' ./files/', ' files/'], ["/usr/bin/php{$php} ", " {$path}/", " {$path}/"], $crontab);
         $crontab = preg_replace('#\bphp8\.\d\b#', "php{$php}", $crontab);
+
+        // The same for what cron runs of WordPress.
+        if (trim((string) $crontab) !== '' && $site->is_wordpress && ! str_contains((string) $crontab, 'SPINUPWP_LOG_PATH')) {
+            $crontab = "SPINUPWP_LOG_PATH=/home/{$user}/.logs/debug.log\n".$crontab;
+        }
         $cacheConf = $cache ? $this->cacheConf($user, $cache) : '';
         $purge = $this->purgeScript($user);
 
@@ -230,6 +235,9 @@ class VitoSiteSetup
         sed -i -E 's/^pm = .*/pm = {$pm}/; s/^pm.max_children = .*/pm.max_children = {$children}/' \$POOL
         # No open_basedir, as on SpinupWP: WordPress plugins resolve paths outside the home directory.
         sed -i '/^php_admin_value\\[open_basedir\\]/d' \$POOL
+        # SpinupWP's own plugin sends WordPress' debug log where this names, out of reach of the web. Without it
+        # the log lands in wp-content/debug.log.
+        grep -q '^env\\[SPINUPWP_LOG_PATH\\]' \$POOL || echo 'env[SPINUPWP_LOG_PATH] = /home/{$user}/.logs/debug.log' >> \$POOL
         php-fpm{$php} -t && systemctl restart php{$php}-fpm
 
         cat > /etc/nginx/conf.d/compression.conf <<'NGX'

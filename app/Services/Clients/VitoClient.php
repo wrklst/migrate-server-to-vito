@@ -4,6 +4,7 @@ namespace App\Services\Clients;
 
 use App\Enums\Provider;
 use App\Exceptions\StepBlocked;
+use App\Models\Connection;
 use App\Models\Server;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
@@ -269,11 +270,37 @@ class VitoClient extends ApiClient
     }
 
     /**
-     * Let a public key log in as the given user of the server.
+     * Let the key of this machine log in as the given user of the server.
+     *
+     * Vito keeps keys with the account and deploys them to servers. The key is created there once and its ID kept
+     * with the Vito connection; every further server gets that same key, and a server that has it is left alone.
+     * Without this every server, and every repeated run of a step, added another copy of the key to the account.
+     *
+     * @return string "present", "reused" or "created"
      */
-    public function deployKey(Server $server, string $name, string $publicKey, string $user): void
+    public function deployKey(Server $server, string $name, string $publicKey, string $user): string
     {
-        $this->forServer($server)->post('ssh-keys', ['name' => $name, 'public_key' => trim($publicKey), 'user' => $user]);
+        $connection = Connection::for(Provider::Vito);
+        $known = $connection->credentials['migrator_key_id'] ?? null;
+
+        if ($known !== null) {
+            if (collect($this->forServer($server)->get('ssh-keys')->json('data', []))->contains('id', (int) $known)) {
+                return 'present';
+            }
+
+            // Should the key have been deleted in Vito, it is created again below.
+            if ($this->forServer($server)->post('ssh-keys', ['key_id' => (int) $known, 'user' => $user])->successful()) {
+                return 'reused';
+            }
+        }
+
+        $created = $this->forServer($server)->post('ssh-keys', ['name' => $name, 'public_key' => trim($publicKey), 'user' => $user])->throw()->json();
+
+        if (isset($created['id'])) {
+            $connection->fill(['credentials' => [...($connection->credentials ?? []), 'migrator_key_id' => (int) $created['id']]])->save();
+        }
+
+        return 'created';
     }
 
     /**

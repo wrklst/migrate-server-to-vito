@@ -11,6 +11,7 @@ use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
+use App\Services\Clients\VitoClient;
 use App\Services\ConfigBackup;
 use App\Services\Dns;
 use App\Services\ForgeScripts;
@@ -481,6 +482,9 @@ test('waiting for vito keeps the step open until the server is ready', function 
     expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('root login is off');
 
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/servers/40/ssh-keys') && $request['user'] === 'vito');
+
+    // The key is created in Vito once and its ID kept; the next server gets that key, and a server that has it is left alone.
+    expect(Connection::for(Provider::Vito)->credentials['migrator_key_id'] ?? null)->toBe(1);
     Process::assertRan(fn ($process) => is_array($process->command) && in_array('vito@203.0.113.1', $process->command) && str_contains(end($process->command), '00-vito-root-login.conf'));
 });
 
@@ -626,4 +630,35 @@ test('a server whose rebuild hetzner refuses does not stay without protection', 
     $calls = Http::recorded(fn ($request) => str_ends_with($request->url(), '/servers/501/actions/change_protection'))->map(fn ($pair) => $pair[0]['rebuild'])->values()->all();
 
     expect($calls)->toBe([false, true]);
+});
+
+test('the key of this machine is kept in vito once and reused for every server', function () {
+    $this->a->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    $client = VitoClient::make();
+
+    // Nothing known yet: the key is created and its ID kept with the connection.
+    Http::fake(['vito.test/*/servers/40/ssh-keys' => Http::response(['id' => 7])]);
+    expect($client->deployKey($this->a, 'vito-migrator x', 'ssh-ed25519 AAAA x', 'vito'))->toBe('created')
+        ->and(Connection::for(Provider::Vito)->credentials['migrator_key_id'])->toBe(7);
+});
+
+test('a server gets the key vito already has instead of another copy, and a server that has it is left alone', function () {
+    $this->a->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    $connection = Connection::for(Provider::Vito);
+    $connection->fill(['credentials' => [...$connection->credentials, 'migrator_key_id' => 7]])->save();
+    $client = VitoClient::make();
+
+    Http::fake(['vito.test/*/servers/40/ssh-keys' => fn ($request) => $request->method() === 'GET' ? Http::response(['data' => [['id' => 2, 'name' => 'somebody']]]) : Http::response(['id' => 7])]);
+    expect($client->deployKey($this->a, 'vito-migrator x', 'ssh-ed25519 AAAA x', 'vito'))->toBe('reused');
+    Http::assertSent(fn ($request) => $request->method() === 'POST' && $request['key_id'] === 7 && ! isset($request['public_key']));
+});
+
+test('a server that has the key of this machine is not given it again', function () {
+    $this->a->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    $connection = Connection::for(Provider::Vito);
+    $connection->fill(['credentials' => [...$connection->credentials, 'migrator_key_id' => 7]])->save();
+
+    Http::fake(['vito.test/*/servers/40/ssh-keys' => Http::response(['data' => [['id' => 7, 'name' => 'vito-migrator x']]])]);
+    expect(VitoClient::make()->deployKey($this->a, 'vito-migrator x', 'ssh-ed25519 AAAA x', 'vito'))->toBe('present');
+    Http::assertNotSent(fn ($request) => $request->method() === 'POST');
 });

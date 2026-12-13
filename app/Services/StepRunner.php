@@ -270,7 +270,10 @@ class StepRunner
         $lines[] = "Site #{$created['id']} was created on {$target->name}. Vito is installing it now.";
 
         if ($sourceControl !== null) {
+            $forgeRelease = $release !== null && ($git['forge'] ?? false) ? ForgeScripts::release($site, (string) ($git['deploy_script'] ?? '')) : null;
+
             $translated = match (true) {
+                $forgeRelease !== null => ['script' => ReleaseDeployment::script($forgeRelease['build'], $release['shared'], $forgeRelease['after']), 'notes' => $forgeRelease['notes']],
                 (bool) ($git['forge'] ?? false) => ForgeScripts::deployment($site, (string) ($git['deploy_script'] ?? '')),
                 $release !== null => ['script' => ReleaseDeployment::script((string) ($git['deploy_script'] ?? ''), $release['shared']), 'notes' => []],
                 default => ['script' => trim("cd \$SITE_PATH\ngit pull origin \$BRANCH\n".trim((string) ($git['deploy_script'] ?? ''))), 'notes' => []],
@@ -520,42 +523,23 @@ class StepRunner
 
         // Sites set up by the migrator have their certificate already; what is left starts only now that DNS points here.
         if ($step->sibling(StepType::ConfigureSite)?->metaValue('configured')) {
-            return implode("\n", app(VitoSiteSetup::class)->finish($step->site, $step->targetServer, $this->servedFrom($step, $created), $step->plan->strategy->restoresFromBackup()));
+            $lines = app(VitoSiteSetup::class)->finish($step->site, $step->targetServer, $this->servedFrom($step, $created), $step->plan->strategy->restoresFromBackup());
+
+            // What Forge scheduled and kept running for the site is not in a crontab of the site user; it is created in Vito.
+            $work = trim($this->startScheduledWork($step, $created, (string) $this->servedFrom($step, $created)));
+
+            return implode("\n", array_filter([...$lines, $work]));
         }
 
         if ($step->target_panel === Panel::Vito) {
             $client = VitoClient::make();
-            $jobs = SetupItem::query()->where('site_id', $step->site_id)->where('key', 'cron')->value('data')['jobs'] ?? [];
-            $path = TransferScript::sitePath(Panel::Vito, $step->site, $created->metaValue('path'));
-
-            // Cron jobs start only now, so nothing ran twice while the old copy was still live.
-            foreach ($jobs as $job) {
-                $client->createCronJob($step->targetServer, $created->metaValue('user', $step->site->systemUser()), str_replace('{path}', $path, $job['command']), $job['expression']);
-            }
 
             if ($step->site->https_enabled) {
                 $client->enableSsl($step->targetServer, $remoteId);
             }
 
-            // Queue workers and daemons start only now as well, for the same reason.
-            $processes = $step->metaValue('workers_created') ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'workers')->value('data')['processes'] ?? []);
-
-            foreach ($processes as $index => $process) {
-                $client->createWorker($step->targetServer, $remoteId, [
-                    'name' => Str::limit(Str::slug($step->site->domain.' '.Str::afterLast(Str::before($process['command'].' ', ' --'), ' ').' '.($index + 1)), 60, ''),
-                    'command' => ForgeScripts::worker($step->site, $process['command'], $process['directory'] ?? null, $path),
-                    'user' => $created->metaValue('user', $step->site->systemUser()),
-                    'numprocs' => (int) ($process['processes'] ?? 1),
-                ]);
-            }
-
-            if ($processes !== []) {
-                $step->mergeMeta(['workers_created' => true]);
-            }
-
             return ($step->site->https_enabled ? 'HTTPS was enabled in Vito.' : 'The site has no HTTPS, as before.')
-                .($jobs ? ' '.count($jobs).' scheduled '.Str::plural('command', count($jobs)).' created as cron jobs.' : '')
-                .($processes ? ' '.count($processes).' background '.Str::plural('process', count($processes)).' created as workers.' : '');
+                .$this->startScheduledWork($step, $created, TransferScript::sitePath(Panel::Vito, $step->site, $created->metaValue('path')));
         }
 
         if ($step->target_panel === Panel::Forge) {
@@ -694,6 +678,46 @@ class StepRunner
     /**
      * The step that recorded the settings of a site, where the plan has one.
      */
+    /**
+     * Create the scheduled commands and the background processes a site had in its old panel as cron jobs and
+     * workers in Vito. They start with the last step, so nothing ran twice while the old copy was still live.
+     */
+    private function startScheduledWork(MigrationStep $step, MigrationStep $created, string $path): string
+    {
+        if ($step->metaValue('work_started')) {
+            return '';
+        }
+
+        $client = VitoClient::make();
+        $user = $created->metaValue('user', $step->site->systemUser());
+        $php = 'php'.VitoServices::phpVersion();
+        $jobs = SetupItem::query()->where('site_id', $step->site_id)->where('key', 'cron')->value('data')['jobs'] ?? [];
+        $processes = $step->metaValue('workers_created') ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'workers')->value('data')['processes'] ?? []);
+
+        foreach ($jobs as $job) {
+            // Forge ran a site with releases from {path}/current; on Vito the path given here is that directory already.
+            $command = str_replace(['{path}/current', '{path}'], $path, $job['command']);
+            $client->createCronJob($step->targetServer, $user, (string) preg_replace('/\bphp\d\.\d\b/', $php, $command), $job['expression']);
+        }
+
+        foreach ($processes as $index => $process) {
+            $client->createWorker($step->targetServer, (int) $created->metaValue('remote_id'), [
+                'name' => Str::limit(Str::slug($step->site->domain.' '.Str::afterLast(Str::before($process['command'].' ', ' --'), ' ').' '.($index + 1)), 60, ''),
+                'command' => ForgeScripts::worker($step->site, $process['command'], $process['directory'] ?? null, $path),
+                'user' => $user,
+                'numprocs' => (int) ($process['processes'] ?? 1),
+            ]);
+        }
+
+        if ($jobs !== [] || $processes !== []) {
+            $step->mergeMeta(['workers_created' => true, 'work_started' => true]);
+            $step->save();
+        }
+
+        return ($jobs ? ' '.count($jobs).' scheduled '.Str::plural('command', count($jobs)).' created as cron jobs.' : '')
+            .($processes ? ' '.count($processes).' background '.Str::plural('process', count($processes)).' created as workers.' : '');
+    }
+
     /**
      * The directory a site answers from on Vito: its own, or the live release where it is deployed in releases.
      */
@@ -997,6 +1021,7 @@ class StepRunner
             keepGitConfig: (bool) $created->metaValue('git'),
             volume: $volume,
             shared: $this->captureOf($step)?->metaValue('release')['shared'] ?? null,
+            forgeRelease: $this->captureOf($step)?->metaValue('release')['forge_release'] ?? null,
         );
 
         // The site lives in Vito from here on; SpinupWP no longer knows it.

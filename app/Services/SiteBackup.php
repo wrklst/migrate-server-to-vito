@@ -154,7 +154,7 @@ class SiteBackup
      * @param  array{mount: string, files: int, tables: int}|null  $volume  Restore from a volume mounted on the server instead of from this machine.
      * @return array{files: int, tables: int}
      */
-    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null, ?array $shared = null): array
+    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null, ?array $shared = null, ?string $forgeRelease = null): array
     {
         set_time_limit(0);
 
@@ -197,6 +197,24 @@ class SiteBackup
         $target = $shared === null ? $path : $path.'/'.ReleaseDeployment::DIRECTORY.'/releases/initial';
         $counted = $shared === null ? $path : $path.'/'.ReleaseDeployment::DIRECTORY;
         $adopt = $shared === null ? 'true' : ReleaseDeployment::adoptCommands($shared, $path);
+        $refresh = 'true';
+
+        // A Forge site arrives as its directory with the live release in it. That is sorted into our layout, and a
+        // Laravel application forgets what it had cached of its old paths.
+        if ($shared !== null && $forgeRelease !== null) {
+            $base = $path.'/'.ReleaseDeployment::DIRECTORY;
+            $target = "{$base}/forge";
+            $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease);
+            $php = '/usr/bin/php'.VitoServices::phpVersion();
+            $refresh = <<<BASH
+            R={$base}/releases/initial
+            rm -f \$R/bootstrap/cache/*.php {$base}/shared/storage/framework/down {$base}/shared/storage/framework/maintenance.php
+            if [ -f \$R/artisan ]; then
+                rm -rf \$R/public/storage
+                sudo -u {$user} bash -c "cd {$base}/current && {$php} artisan storage:link && {$php} artisan optimize" > /dev/null 2>&1 || echo "note: artisan optimize did not run"
+            fi
+            BASH;
+        }
 
         if ($shared !== null) {
             $saveGit = $restoreGit = 'true';
@@ -220,6 +238,7 @@ class SiteBackup
         rm -f {$path}/vito-migrator-db.sql.gz
         {$credentials}
         chown -R {$user}:{$user} {$path}
+        {$refresh}
         # On Vito the web server reads the files of a site through the group of the site user. Sites come with modes
         # such as 604 and 705 that leave the group out, which was enough where the web server was "everybody else".
         chmod -R g+rX {$path}

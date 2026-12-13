@@ -41,6 +41,56 @@ class DatabaseDiscovery
     }
 
     /**
+     * The database of a Laravel site on a Forge server, from its .env. Forge keeps that file beside the releases.
+     *
+     * @return array{name: string, user: string, password: string, host: string, tables: int, file: string}|null Null when the site
+     *                                                                                                           uses no MySQL database.
+     */
+    public function fromEnv(Site $site, Server $server): ?array
+    {
+        $path = TransferScript::sitePath(Panel::Forge, $site);
+        $live = TransferScript::livePath(Panel::Forge, $site);
+        $user = $site->site_user ?: TransferScript::loginUser(Panel::Forge);
+        $ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-p', (string) $server->ssh_port, "{$user}@{$server->ip_address}", 'bash -s'];
+
+        $env = Process::timeout(60)->input("cat {$path}/.env 2>/dev/null || cat {$live}/.env 2>/dev/null || echo NO-ENV")->run($ssh)->throw()->output();
+
+        if (str_contains($env, 'NO-ENV')) {
+            return null;
+        }
+
+        $value = function (string $key) use ($env): ?string {
+            if (preg_match('/^'.preg_quote($key, '/').'=(.*)$/m', $env, $found) !== 1) {
+                return null;
+            }
+
+            $raw = trim($found[1]);
+
+            // Quoted values keep what is inside the quotes; unquoted ones end at a comment.
+            return preg_match('/^"((?:[^"\\\\]|\\\\.)*)"/', $raw, $quoted) === 1 ? stripcslashes($quoted[1])
+                : (preg_match("/^'([^']*)'/", $raw, $single) === 1 ? $single[1] : trim((string) preg_replace('/\s+#.*$/', '', $raw)));
+        };
+
+        $connection = $value('DB_CONNECTION') ?? 'mysql';
+
+        if (! in_array($connection, ['mysql', 'mariadb'], true) || blank($value('DB_DATABASE'))) {
+            return in_array($connection, ['mysql', 'mariadb', 'sqlite', 'null'], true) || blank($value('DB_DATABASE')) ? null
+                : throw new RuntimeException("{$site->domain} uses a {$connection} database, which the migration does not carry over yet.");
+        }
+
+        $database = ['name' => (string) $value('DB_DATABASE'), 'user' => (string) $value('DB_USERNAME'), 'password' => (string) $value('DB_PASSWORD'), 'host' => $value('DB_HOST') ?: '127.0.0.1'];
+
+        if (! in_array($database['host'], ['127.0.0.1', 'localhost', '::1'], true)) {
+            // The database is on another server and stays there; nothing of it is on this one.
+            return null;
+        }
+
+        $tables = (int) trim(Process::timeout(120)->input(SiteBackup::mysql('mysql -N', $database).' '.escapeshellarg($database['name'])." -e 'SHOW TABLES' 2>/dev/null | wc -l")->run($ssh)->output());
+
+        return [...$database, 'tables' => $tables, 'file' => '.env'];
+    }
+
+    /**
      * The PHP program that runs in the directory of the site, as the user of the site.
      */
     public static function script(): string

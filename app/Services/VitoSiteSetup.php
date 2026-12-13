@@ -154,8 +154,10 @@ class VitoSiteSetup
      *
      * @return array{ini: array<string, string>, pm: string, children: int, modules: list<string>, crontab: string}
      */
-    public function probe(Site $site, Server $source): array
+    public function probe(Site $site, Server $source, ?string $webRoot = null, ?string $user = null): array
     {
+        $webRoot ??= TransferScript::webRoot(Panel::SpinupWp, $site);
+        $user ??= $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
         $file = 'probe-'.Str::lower(Str::random(16)).'.php';
         $keys = var_export(self::INI, true);
         $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; echo json_encode(["ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
@@ -170,7 +172,7 @@ class VitoSiteSetup
             .' preg_match("/^pm\\s*=\\s*(\\w+)/m", $pool, $pm); preg_match("/^pm\\.max_children\\s*=\\s*(\\d+)/m", $pool, $children);'
             .' echo json_encode(["ini" => $ini, "pm" => $pm[1] ?? "dynamic", "children" => (int) ($children[1] ?? 5), "modules" => array_map("strtolower", get_loaded_extensions()), "source" => "configuration"]);';
 
-        $script = "cd /sites/{$site->domain}/files || exit 1\ncat > {$file} <<'PROBE'\n{$php}\nPROBE\n"
+        $script = "cd {$webRoot} || exit 1\ncat > {$file} <<'PROBE'\n{$php}\nPROBE\n"
             ."OUT=\$(curl -sk --resolve {$site->domain}:443:127.0.0.1 https://{$site->domain}/{$file}); rm -f {$file}\n"
             ."case \"\$OUT\" in\n  '{\"ini\"'*) echo \"\$OUT\" ;;\n  *)\n"
             ."    V={$version}; [ -n \"\$V\" ] || V=\$(php -r 'echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;')\n"
@@ -179,7 +181,7 @@ class VitoSiteSetup
             ."    php\$V -c \$FPM_INI <<'FALLBACK'\n<?php {$fallback}\nFALLBACK\n    ;;\nesac\n"
             ."echo; echo '---CRONTAB---'; crontab -l 2>/dev/null | grep -v '^#' || true\n";
 
-        $output = $this->ssh($source, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp), 'bash -s', $script);
+        $output = $this->ssh($source, $user, 'bash -s', $script);
         [$json, $crontab] = array_pad(explode('---CRONTAB---', $output, 2), 2, '');
         $data = json_decode(trim($json), true);
 

@@ -718,6 +718,10 @@ class StepRunner
         $site = $step->site;
         $server = $step->sourceServer;
 
+        if ($step->source_panel === Panel::Forge) {
+            return $this->captureForgeSetup($step);
+        }
+
         $panel = $site->spinupwp_id ? SpinupWpClient::make()->site($site->spinupwp_id) : throw new StepBlocked("{$site->domain} is not known to SpinupWP any more.");
 
         // Everything from here on logs in as the user of the site. SpinupWP authorizes keys per site user, so the
@@ -801,6 +805,75 @@ class StepRunner
         } else {
             $lines[] = '! The PHP settings in effect could not be read from the running site. Compare them with the configuration backup after the move.';
         }
+
+        return implode("\n", [...$lines, "Kept on this machine in {$directory}/setup.json."]);
+    }
+
+    /**
+     * The same for a site on a Forge server. Forge runs every site as one user, which this machine logs in as; what
+     * the site uses was read from Forge's API with the inventory.
+     */
+    private function captureForgeSetup(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $server = $step->sourceServer;
+        $user = $site->site_user ?: TransferScript::loginUser(Panel::Forge);
+
+        $this->guardSetup($step, recorded: true);
+
+        $database = app(DatabaseDiscovery::class)->fromEnv($site, $server);
+        $site->fill(['database_name' => $database['name'] ?? $site->database_name])->save();
+        $step->mergeMeta(['database' => $database]);
+
+        $live = TransferScript::livePath(Panel::Forge, $site);
+        $webRoot = $live.(trim((string) $site->public_folder, '/') === '' ? '' : '/'.trim((string) $site->public_folder, '/'));
+        $probe = rescue(fn () => app(VitoSiteSetup::class)->probe($site, $server, $webRoot, $user), null, report: false);
+
+        // Forge runs all sites as one user, so that user's crontab belongs to the server, not to this site. What
+        // the site itself has scheduled in Forge is among its setup and is created again in Vito.
+        if ($probe !== null) {
+            $probe['crontab'] = '';
+        }
+
+        $items = SetupItem::query()->where('site_id', $site->id)->get();
+        $directory = SiteBackup::directory($site, $server);
+
+        File::ensureDirectoryExists($directory);
+        File::put("{$directory}/setup.json", json_encode([
+            'recorded_at' => now()->toIso8601String(),
+            'site' => $site->only(['domain', 'additional_domains', 'site_user', 'php_version', 'public_folder', 'is_wordpress', 'https_enabled', 'page_cache_enabled']),
+            'setup' => $items->map(fn (SetupItem $item) => $item->only(['key', 'support', 'detail', 'data']))->all(),
+            'running' => $probe,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+
+        $step->mergeMeta(['probe' => $probe]);
+
+        $lines = [];
+
+        if ($database) {
+            $lines[] = "Database {$database['name']} (user {$database['user']}, {$database['tables']} tables), from .env. It is created again on Vito with the same name, user and password.";
+        }
+
+        $release = app(ReleaseDeployment::class)->inspectForge($server, $site);
+        $step->mergeMeta(['release' => $release]);
+
+        if ($release !== null) {
+            $lines[] = 'Zero-downtime deployments: release '.$release['forge_release'].' is live'.($release['commit'] !== '' ? ', at commit '.substr($release['commit'], 0, 7) : '').'. On Vito it becomes the first release; every deployment builds a new one and goes live by switching a link.';
+            $lines[] = 'Kept across deployments, as Forge links them into every release: '.($release['shared'] === [] ? 'nothing' : implode(', ', $release['shared'])).'.';
+
+            if ($release['refused'] !== []) {
+                $lines[] = '! `composer install` will stop on PHP '.VitoServices::phpVersion().' because of '.implode(', ', $release['refused']).'. The site comes over with the dependencies it has and runs, but no deployment gets through until these packages were updated in the repository.';
+            }
+        }
+
+        $facts = app(SiteBackup::class)->facts($server, $user, TransferScript::sitePath(Panel::Forge, $site), $site, $database);
+        $step->mergeMeta(['measured' => $facts]);
+        $lines[] = 'On the server: '.number_format($facts['files']).' files ('.bytes($facts['bytes']).', older releases included)'.($facts['tables'] > 0 ? ", database with {$facts['tables']} tables that can be read." : ', no database.');
+
+        $lines[] = 'Settings in Forge: '.($items->map(fn (SetupItem $item) => SetupAudit::CATALOG[$item->key]['label'] ?? $item->key)->implode(', ') ?: 'nothing beyond the defaults').'.';
+        $lines[] = $probe
+            ? 'PHP as it runs: '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes, ".count($probe['modules']).' extensions.'
+            : '! The PHP settings in effect could not be read from the running site. Compare them with the configuration backup after the move.';
 
         return implode("\n", [...$lines, "Kept on this machine in {$directory}/setup.json."]);
     }

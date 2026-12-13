@@ -30,6 +30,17 @@ class TransferScript
     }
 
     /**
+     * The directory the application of a site runs from on its old server. A Forge site with zero-downtime
+     * deployments runs from the release its `current` link points at; every other site from its own directory.
+     */
+    public static function livePath(Panel $panel, Site $site): string
+    {
+        $path = self::sitePath($panel, $site);
+
+        return $panel === Panel::Forge && SetupItem::query()->where('site_id', $site->id)->where('key', 'zero_downtime')->exists() ? "{$path}/current" : $path;
+    }
+
+    /**
      * The directory the web server answers from: the directory of the site, or the public folder inside it.
      * WordPress lives there, and WP-CLI only finds it from there or from below.
      */

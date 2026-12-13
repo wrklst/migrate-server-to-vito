@@ -153,8 +153,12 @@ class PlanBuilder
             throw new InvalidArgumentException('Rebuilding in place needs no server to park sites on: the sites wait in the backup on this machine.');
         }
 
-        if ($servers->contains(fn (Server $server) => $server->panel !== Panel::SpinupWp)) {
-            throw new InvalidArgumentException('Rebuilding in place from a local backup is only built for servers managed by SpinupWP.');
+        // Forge servers are rebuilt in place with a volume only: their sites, databases and configuration are read
+        // by the rescue system, which the copy to this machine has no counterpart for.
+        if ($servers->contains(fn (Server $server) => ! in_array($server->panel, $strategy->usesVolume() ? [Panel::SpinupWp, Panel::Forge] : [Panel::SpinupWp], true))) {
+            throw new InvalidArgumentException($strategy->usesVolume()
+                ? 'Rebuilding in place with a volume is built for servers managed by SpinupWP or Forge.'
+                : 'Rebuilding in place from a local backup is only built for servers managed by SpinupWP. For Forge servers use the strategy with a volume.');
         }
 
         if ($strategy->usesVolume() && ($unknown = $servers->whereNull('hetzner_id'))->isNotEmpty()) {
@@ -175,15 +179,15 @@ class PlanBuilder
                 'site_id' => $site->id,
                 'source_server_id' => $server->id,
                 'target_server_id' => $server->id,
-                'source_panel' => Panel::SpinupWp,
+                'source_panel' => $server->panel,
                 'target_panel' => $target,
             ];
 
             foreach ($groups[$server->id] as $site) {
                 // With a volume nothing travels to this machine: the site is measured and its database read instead.
                 $strategy->usesVolume()
-                    ? $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, Panel::SpinupWp))
-                    : $this->addGroup("{$site->domain}: record its settings and rehearse the backup", [StepType::CaptureSetup, StepType::BackupSite], $attributes($site, Panel::SpinupWp));
+                    ? $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, $server->panel))
+                    : $this->addGroup("{$site->domain}: record its settings and rehearse the backup", [StepType::CaptureSetup, StepType::BackupSite], $attributes($site, $server->panel));
             }
 
             // With a volume the last copy is made on the server itself, by the rescue system, which also reads the
@@ -213,7 +217,7 @@ class PlanBuilder
             ], [
                 'source_server_id' => $server->id,
                 'target_server_id' => $server->id,
-                'source_panel' => Panel::SpinupWp,
+                'source_panel' => $server->panel,
                 'target_panel' => Panel::Vito,
             ]);
 
@@ -228,7 +232,7 @@ class PlanBuilder
             }
 
             if ($strategy->usesVolume()) {
-                $this->addGroup("Remove the volume of {$server->name}", [StepType::RemoveVolume], ['source_server_id' => $server->id, 'target_server_id' => $server->id, 'source_panel' => Panel::SpinupWp, 'target_panel' => Panel::Vito]);
+                $this->addGroup("Remove the volume of {$server->name}", [StepType::RemoveVolume], ['source_server_id' => $server->id, 'target_server_id' => $server->id, 'source_panel' => $server->panel, 'target_panel' => Panel::Vito]);
             }
         }
 

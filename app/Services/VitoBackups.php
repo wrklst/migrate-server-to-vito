@@ -72,6 +72,42 @@ class VitoBackups
     }
 
     /**
+     * Delete the backups Vito takes itself, with their files in the storage. Only for sites whose backup by the
+     * plugin is there: a backup of Vito whose site has none of the new kind yet is kept.
+     *
+     * @return list<string>
+     */
+    public function removeNative(Server $server): array
+    {
+        $client = VitoClient::make();
+        $covered = collect($client->siteBackups($server) ?? [])->filter(fn (array $site) => ($site['last_good'] ?? null) !== null);
+        $sites = collect($client->sites($server))->keyBy('id');
+        $lines = [];
+
+        foreach ($client->backups($server) ?? [] as $backup) {
+            $what = $backup['path'] ?? $backup['database'];
+            // A backup of files belongs to the site whose directory it packs; one of a database to the site the
+            // plugin noted with it, or the site whose new backup holds that database.
+            $site = $covered->first(fn (array $site) => ($backup['site'] ?? null) === $site['site']
+                || ($backup['path'] !== null && rtrim((string) $backup['path'], '/') === rtrim((string) preg_replace('#/current$#', '', (string) ($sites->get($site['site'])['path'] ?? '')), '/'))
+                || ($backup['database'] !== null && collect($site['last_good']['databases'] ?? [])->contains('name', $backup['database'])));
+
+            if ($site === null) {
+                $lines[] = "! Backup #{$backup['id']} of {$what} was kept: no site with a backup of the new kind holds it.";
+
+                continue;
+            }
+
+            $result = $client->deleteBackup($server, (int) $backup['id']);
+            $lines[] = ($result['deleted'] ?? false)
+                ? "Backup #{$backup['id']} of {$what} is being deleted with its ".($result['files'] ?? '?')." files; {$site['domain']} is backed up by the plugin."
+                : "! Backup #{$backup['id']} of {$what} was not deleted: ".($result['message'] ?? 'no reason given').'.';
+        }
+
+        return $lines === [] ? ['Vito has no backups of its own on this server.'] : $lines;
+    }
+
+    /**
      * Take the backups of the server again whose last run failed.
      *
      * @return list<string>

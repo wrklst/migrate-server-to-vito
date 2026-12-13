@@ -199,6 +199,35 @@ class VitoClient extends ApiClient
     }
 
     /**
+     * Delete one of Vito's own backups with its files in the storage. Needs the plugin "Backup Policies" from 0.2.1 on.
+     *
+     * @return array<string, mixed>
+     */
+    public function deleteBackup(Server $server, int $backupId): array
+    {
+        try {
+            return $this->forServer($server)->delete("backup-policies/backups/{$backupId}")->throw()->json();
+        } catch (RequestException $exception) {
+            throw in_array($exception->response->status(), [404, 405], true)
+                ? new StepBlocked('The plugin "Backup Policies" in Vito is older than 0.2.1 and cannot delete Vito\'s own backups. Update it under Admin → Plugins, then run this again.')
+                : $exception;
+        }
+    }
+
+    /**
+     * Switch on the deployment of a site with every push. Vito has no endpoint for it; the plugin "Backup Policies"
+     * adds one from 0.2.1 on. False when that endpoint is not there.
+     */
+    public function enableAutoDeployment(Server $server, int $siteId): bool
+    {
+        try {
+            return (bool) $this->forServer($server)->put("sites/{$siteId}/auto-deployment", ['enabled' => true])->throw()->json('auto_deploy');
+        } catch (RequestException $exception) {
+            return in_array($exception->response->status(), [404, 405], true) ? false : throw $exception;
+        }
+    }
+
+    /**
      * Create a worker (a process kept running by Supervisor) for a site.
      *
      * @param  array{name: string, command: string, user: string, numprocs: int}  $worker

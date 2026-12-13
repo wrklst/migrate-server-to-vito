@@ -17,6 +17,7 @@ use App\Services\ReleaseDeployment;
 use App\Services\SetupAudit;
 use App\Services\SiteBackup;
 use App\Services\TransferScript;
+use App\Services\VitoBackups;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -609,7 +610,7 @@ test('an application is saved with its own database login and comes back with th
     $this->post(route('steps.run', $create = offlineStep(StepType::CreateSite, $app)));
 
     expect($create->refresh())->status->toBe(StepStatus::Done)
-        ->output->toContain('Database cti with the user cti_user')->toContain('connected to acme/callmonitor (main) through the source control "Acme"')->toContain('! Push-to-deploy was on in SpinupWP')
+        ->output->toContain('Database cti with the user cti_user')->toContain('connected to acme/callmonitor (main) through the source control "Acme"')->toContain('! Push-to-deploy was on before. Switch on auto deployment for the site in Vito')
         ->and($create->metaValue('git'))->toBeTrue();
 
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/databases') && $request['name'] === 'cti' && $request['username'] === 'cti_user' && $request['password'] === 'pw1');
@@ -1100,6 +1101,8 @@ test('a site from a repository comes to vito with releases: its old files are th
     $this->post(route('steps.run', $create = offlineStep(StepType::CreateSite, $app)));
 
     expect($create->refresh())->status->toBe(StepStatus::Done)->output->toContain('Deployments build a new release in .deploy/releases')->toContain('Shared between them: app/Config.php, cache/.');
+    // The Vito in this test answers the endpoint of the plugin, so push-to-deploy is carried over as well.
+    Http::assertSent(fn ($request) => $request->method() === 'PUT' && str_ends_with($request->url(), '/sites/9/auto-deployment') && $request['enabled'] === true);
 
     // Node.js is asked for because the deploy script uses npm. The script builds beside the live release.
     Http::assertSent(fn ($request) => $request->method() === 'POST' && str_ends_with($request->url(), '/sites') && $request['type'] === 'php' && $request['package_manager'] === 'node');
@@ -1157,3 +1160,30 @@ test('packages that do not allow the php version of the new server are named bef
     ['>=5.3.0', false],
     ['*', false],
 ]);
+
+test('vito\'s own backups are removed only for sites the plugin has backed up', function () {
+    $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+    Http::fake([
+        'vito.test/api/projects/3/servers/40/site-backups' => Http::response(['data' => [
+            ['site' => 9, 'domain' => 'shop.example', 'last_good' => ['id' => 1, 'databases' => [['name' => 'shop_db', 'tables' => 12, 'bytes' => 10]]]],
+            ['site' => 10, 'domain' => 'blog.example', 'last_good' => null],
+        ]]),
+        'vito.test/api/projects/3/servers/40/backup-policies/backups/*' => Http::response(['deleted' => true, 'files' => 2]),
+        'vito.test/api/projects/3/servers/40/backup-policies' => Http::response(['data' => [
+            ['id' => 1, 'type' => 'file', 'path' => '/home/shop/shop.example', 'database' => null, 'site' => null],
+            ['id' => 2, 'type' => 'database', 'path' => null, 'database' => 'shop_db', 'site' => null],
+            ['id' => 3, 'type' => 'file', 'path' => '/home/blog/blog.example', 'database' => null, 'site' => 10],
+        ]]),
+        'vito.test/api/projects/3/servers/40/sites*' => Http::response(['data' => [['id' => 9, 'domain' => 'shop.example', 'path' => '/home/shop/shop.example'], ['id' => 10, 'domain' => 'blog.example', 'path' => '/home/blog/blog.example']]]),
+    ]);
+
+    $lines = app(VitoBackups::class)->removeNative($this->server);
+
+    expect($lines)->toHaveCount(3)
+        ->and($lines[0])->toContain('Backup #1 of /home/shop/shop.example is being deleted with its 2 files')
+        ->and($lines[1])->toContain('Backup #2 of shop_db is being deleted')
+        ->and($lines[2])->toContain('! Backup #3 of /home/blog/blog.example was kept');
+
+    Http::assertSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/backups/1'));
+    Http::assertNotSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/backups/3'));
+});

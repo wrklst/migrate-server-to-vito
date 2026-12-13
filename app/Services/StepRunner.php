@@ -286,7 +286,10 @@ class StepRunner
             }
 
             if ($git['push_enabled'] ?? false) {
-                $lines[] = '! Push-to-deploy was on in SpinupWP. Switch on auto deployment for the site in Vito; that setting has no API.';
+                // Vito has the switch only on the page of the site; the plugin "Backup Policies" adds an endpoint for it.
+                $lines[] = rescue(fn () => $client->enableAutoDeployment($target, (int) $created['id']), false, report: false)
+                    ? 'Auto deployment is on: every push to the branch deploys the site, as push-to-deploy did before.'
+                    : '! Push-to-deploy was on before. Switch on auto deployment for the site in Vito; that could not be done from here.';
             }
         } elseif ($repository !== null) {
             $lines[] = "! {$repository} could not be connected: the Vito project has no source control named \"{$found[1]}\". The site is created without Git; connect it in Vito afterwards.";

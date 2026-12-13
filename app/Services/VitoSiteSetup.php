@@ -482,6 +482,11 @@ class VitoSiteSetup
     /**
      * What SpinupWP closes on every site: configuration and log files.
      */
+    /**
+     * Where Vito writes the files it verifies domains with.
+     */
+    private const VERIFY = '/var/lib/vito/verify';
+
     private const DENIED = '~ \\.(ini|log|conf|blade.php)$';
 
     private function vhost(Site $site, string $user, string $path, string $php, ?array $cache, array $rules, array $probe, ?string $certificates = null, bool $protected = false, ?array $routing = null): string
@@ -506,6 +511,10 @@ class VitoSiteSetup
 
         $auth = $protected ? "\n    auth_basic \"Restricted\";\n    auth_basic_user_file /etc/nginx/htpasswd/{$site->domain};" : '';
         $openChallenge = $protected ? ' auth_basic off;' : '';
+
+        // Vito checks that a domain really leads to the site by fetching a file it wrote below this address. Without
+        // it the domains of the site stay "pending" in Vito for ever.
+        $verification = 'location ^~ /.well-known/vito/ { allow all; auth_basic off; default_type text/plain; add_header Cache-Control "no-store" always; alias '.self::VERIFY.'/; try_files $uri =404; }';
 
         $hardening = (($rules['xmlrpc_protected'] ?? false) ? "    location = /xmlrpc.php { deny all; }\n" : '')
             .(($rules['uploads_directory_protected'] ?? false) ? "    location ~* ^/wp-content/uploads/.*\\.php\$ { deny all; }\n" : '');
@@ -544,6 +553,7 @@ class VitoSiteSetup
             server_name {$all};
 
             location ^~ /.well-known/acme-challenge/ { root {$path}; allow all; try_files \$uri =404; }
+            {$verification}
             location / { return 301 https://{$site->domain}\$request_uri; }
         }
         {$aliasServer}
@@ -569,6 +579,7 @@ class VitoSiteSetup
             add_header Fastcgi-Cache \$upstream_cache_status always;
 
             location ^~ /.well-known/acme-challenge/ { allow all;{$openChallenge} try_files \$uri =404; }
+            {$verification}
             location ~ /\\.(?!well-known).* { deny all; }
         {$denied}
         {$hardening}

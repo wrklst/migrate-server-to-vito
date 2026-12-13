@@ -505,6 +505,7 @@ test('sites that are not wordpress are set up like the others, and a step for ba
 test('every site of a server gets its backups through the plugin, with the database it was created with', function () {
     $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
     offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'database' => 'shop_db']])->save();
+    Process::fake(['*' => Process::result('installed')]);
     Http::fake([
         'vito.test/api/projects/3/storage-providers*' => Http::response(['data' => [['id' => 4, 'provider' => 's3', 'profile' => 'offsite']]]),
         'vito.test/api/projects/3/servers/40/backup-policies/sites/*' => fn ($request) => Http::response(['backups' => [
@@ -520,6 +521,11 @@ test('every site of a server gets its backups through the plugin, with the datab
     expect($step->refresh())->status->toBe(StepStatus::Done)
         ->output->toContain('shop.example: file backup #1 created and started (37 1 * * *), database backup #2 created and started')
         ->toContain('Keeps 7 daily, 4 weekly, 12 monthly, one of every year.')->toContain('! No database named blog')->toContain('Storage provider: #4 offsite');
+
+    // The upload tool is on the server before the first backup starts, so backups that start together do not
+    // install it over each other.
+    expect($step->output)->toContain('The AWS CLI was installed on the server');
+    Process::assertRan(fn ($process) => is_array($process->command) && in_array('vito@203.0.113.9', $process->command) && str_contains((string) $process->input, 'awscli-exe-linux'));
 
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/9') && $request['storage'] === 4 && $request['database'] === 'shop_db' && $request['daily'] === 7 && $request['weekly'] === 4 && $request['monthly'] === 12 && ! isset($request['yearly']));
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/10') && ! isset($request['database']));

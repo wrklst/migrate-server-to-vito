@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Enums\Panel;
 use App\Enums\Provider;
 use App\Enums\StepType;
 use App\Exceptions\StepBlocked;
@@ -10,6 +11,7 @@ use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
 use App\Services\Clients\VitoClient;
+use Illuminate\Support\Facades\Process;
 use RuntimeException;
 
 /**
@@ -40,7 +42,7 @@ class VitoBackups
         }
 
         $storage = $this->storage($client, $server);
-        $lines = [];
+        $lines = array_filter([$this->installStorageTool($server, $storage)]);
 
         foreach ($client->sites($server) as $index => $remote) {
             // The first backup to a storage installs the tool for it on the server. Backups that start beside it
@@ -82,6 +84,43 @@ class VitoBackups
 
                 return "Backup #{$backup['id']} of ".($backup['path'] ?? $backup['database']).' was started again. It had failed'.(filled($backup['last_file']['message'] ?? null) ? ': '.$backup['last_file']['message'] : ' without a reason being recorded').'.';
             })->values()->all();
+    }
+
+    /**
+     * Vito installs the AWS CLI with the first upload to an S3 storage, in the home directory of its user. Several
+     * backups that start on a new server do that at once, unpack over each other and hang on the question whether to
+     * overwrite, which holds Vito's queue for an hour. So the tool is installed before any backup is created.
+     *
+     * @param  array<string, mixed>  $storage
+     */
+    private function installStorageTool(Server $server, array $storage): ?string
+    {
+        if (! in_array(strtolower((string) ($storage['provider'] ?? '')), ['s3', 'wasabi'], true)) {
+            return null;
+        }
+
+        $script = <<<'BASH'
+        set -e
+        if command -v aws >/dev/null 2>&1; then echo present; exit 0; fi
+        D=$(mktemp -d)
+        cd "$D"
+        curl -fsS "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o aws.zip
+        unzip -q aws.zip
+        sudo ./aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update >/dev/null
+        cd / && rm -rf "$D"
+        command -v aws >/dev/null 2>&1 && echo installed
+        BASH;
+
+        $output = rescue(fn () => Process::timeout(600)->input($script)->run([
+            'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new',
+            '-p', (string) $server->ssh_port, TransferScript::loginUser(Panel::Vito)."@{$server->ip_address}", 'bash -s',
+        ])->throw()->output(), '', report: false);
+
+        return match (true) {
+            str_contains($output, 'installed') => 'The AWS CLI was installed on the server for the uploads, before the first backup starts.',
+            str_contains($output, 'present') => null,
+            default => '! The AWS CLI could not be installed on the server beforehand. Backups that start together may fail on a new server; take them again with --retry-failed.',
+        };
     }
 
     private function waitForFirstBackups(VitoClient $client, Server $server): void

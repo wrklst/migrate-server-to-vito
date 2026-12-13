@@ -207,8 +207,10 @@ class VolumeTransfer
      *
      * @param  Collection<int, Site>  $sites
      */
-    public function forgeCopyScript(Collection $sites, int $volumeId, string $user): string
+    public function forgeCopyScript(Collection $sites, int $volumeId, string $user, ?array $docker = null, ?array $mail = null): string
     {
+        $dockerCopy = DockerApps::copyCommands($docker, $user);
+        $mailCopy = InboundMail::copyCommands($mail);
         $device = self::device($volumeId);
         $domains = $sites->pluck('domain')->implode(' ');
         $dump = self::DUMP;
@@ -261,6 +263,9 @@ class VolumeTransfer
         # What else the user of the sites had: keys, scripts, the configuration of tools. Not the sites again.
         mkdir -p /mnt/volume/home
         rsync -aH --numeric-ids --delete {$excludes} --exclude=/.vito-migrator --exclude=/.cache --exclude=/.npm --exclude=/.composer/cache "\$HOME_DIR/" /mnt/volume/home/ || fail "copying the home directory"
+
+        {$dockerCopy}
+        {$mailCopy}
 
         # The whole configuration stays on the volume, and what the migration needs of it goes into an archive.
         rsync -aH --numeric-ids --delete /mnt/old/etc/ /mnt/volume/etc/ || fail "copying /etc"
@@ -316,7 +321,7 @@ class VolumeTransfer
     public function startCopy(Server $server, Collection $sites, int $volumeId): void
     {
         $script = $server->panel === Panel::Forge
-            ? $this->forgeCopyScript($sites, $volumeId, TransferScript::loginUser(Panel::Forge))
+            ? $this->forgeCopyScript($sites, $volumeId, TransferScript::loginUser(Panel::Forge), DockerApps::of($server), InboundMail::of($server))
             : $this->copyScript($sites, $volumeId);
 
         Process::timeout(120)->input($script)->run(
@@ -327,21 +332,27 @@ class VolumeTransfer
     /**
      * How the copy in the rescue system is doing.
      *
-     * @return array{state: string, log: string, sites: array<string, array{files: int, source: int, dump: int}>}
+     * @return array{state: string, log: string, sites: array<string, array{files: int, source: int, dump: int}>, volumes: array<string, array{files: int, source: int}>, images: array<string, int>, mail: ?int}
      */
     public function copyState(Server $server): array
     {
         $output = Process::timeout(60)->run(
-            $this->rescue($server)." 'cat /root/vito-copy.state 2>/dev/null || echo none; echo ---LOG---; tail -n 60 /root/vito-copy.log 2>/dev/null'"
+            $this->rescue($server)." 'cat /root/vito-copy.state 2>/dev/null || echo none; echo ---LOG---; tail -n 200 /root/vito-copy.log 2>/dev/null'"
         )->throw()->output();
 
         [$state, $log] = array_pad(explode('---LOG---', $output, 2), 2, '');
         preg_match_all('/^SITE (\S+) files=(\d+) source=(\d+) dump=(\d+)/m', $log, $found, PREG_SET_ORDER);
+        preg_match_all('/^VOLUME (\S+) files=(\d+) source=(\d+)/m', $log, $volumes, PREG_SET_ORDER);
+        preg_match_all('/^IMAGE (\S+) bytes=(\d+)/m', $log, $images, PREG_SET_ORDER);
+        preg_match('/^MAIL waiting=(\d+)/m', $log, $mail);
 
         return [
             'state' => trim($state),
             'log' => trim($log),
             'sites' => collect($found)->mapWithKeys(fn (array $site) => [$site[1] => ['files' => (int) $site[2], 'source' => (int) $site[3], 'dump' => (int) $site[4]]])->all(),
+            'volumes' => collect($volumes)->mapWithKeys(fn (array $volume) => [$volume[1] => ['files' => (int) $volume[2], 'source' => (int) $volume[3]]])->all(),
+            'images' => collect($images)->mapWithKeys(fn (array $image) => [$image[1] => (int) $image[2]])->all(),
+            'mail' => isset($mail[1]) ? (int) $mail[1] : null,
         ];
     }
 
@@ -417,6 +428,39 @@ class VolumeTransfer
         return array_map(fn (array $line) => $line[1] === 'added'
             ? "Web server: {$line[2]} of the old server is in place again."
             : "! Web server: {$line[2]} of the old server was not taken over, the new web server does not accept it next to its own configuration.", $found);
+    }
+
+    /**
+     * What the one user of a Forge server kept in its home directory beside the sites: scripts, notes, files it
+     * put there by hand. On Vito every site has a user of its own, so these go to the user that manages the
+     * server, with the directories of the sites named where they are now. Hidden files (keys, the settings of
+     * tools) are given to the site users when their sites are restored and are not copied here.
+     *
+     * @param  array<string, string>  $paths  Old directory of every site => its new one.
+     * @return list<string>
+     */
+    public function restoreHome(Server $server, array $paths): array
+    {
+        $mount = self::MOUNT;
+        $user = TransferScript::loginUser(Panel::Vito);
+        $target = "/home/{$user}/from-old-server";
+        $rewrite = DockerApps::rewriteCommands($paths, $target, 3);
+
+        $output = Process::timeout(600)->input(<<<BASH
+        [ -d {$mount}/home ] || exit 0
+        [ -e {$target} ] && { echo "present \$(ls -A {$target} | wc -l)"; exit 0; }
+        COUNT=\$(find {$mount}/home -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l)
+        [ "\$COUNT" -gt 0 ] || exit 0
+        mkdir -p {$target}
+        rsync -a --exclude='/.*' {$mount}/home/ {$target}/
+        {$rewrite}
+        chown -R {$user}:{$user} {$target} && chmod 700 {$target}
+        echo "copied \$COUNT"
+        BASH)->run($this->ssh($server, $user)." 'sudo bash -s'")->output();
+
+        return preg_match('/^(copied|present) (\d+)/m', $output, $found) === 1
+            ? ["What lay in the home directory of the old server beside the sites ({$found[2]} entries: scripts, notes) is in {$target}, with the directories of the sites named where they are now."]
+            : [];
     }
 
     public function unmount(Server $server): void

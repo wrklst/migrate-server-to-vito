@@ -1,6 +1,8 @@
 <?php
 
+use App\Models\Server;
 use App\Services\Dns;
+use App\Services\ServerProbe;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
@@ -21,6 +23,14 @@ pest()->extend(TestCase::class)
     ->beforeEach(function () {
         Http::preventStrayRequests();
         Dns::$nameserverLookup = fn (string $zone) => [];
+        // No test logs in to a server to look for Docker and mail; those that care say what the server tells.
+        app()->bind(ServerProbe::class, fn () => new class extends ServerProbe
+        {
+            public function read(Server $server): ?array
+            {
+                return ['docker' => null, 'mail' => null, 'proxies' => []];
+            }
+        });
     })
     ->in('Feature');
 

@@ -899,6 +899,25 @@ class StepRunner
         $step->mergeMeta(['measured' => $facts]);
         $lines[] = 'On the server: '.number_format($facts['files']).' files ('.bytes($facts['bytes']).', older releases included)'.($facts['tables'] > 0 ? ", database with {$facts['tables']} tables that can be read." : ', no database.');
 
+        // Applications in Docker: the images their containers were made from are written to files now, while the
+        // site runs, so that the time it is offline is not spent on that.
+        if (DockerApps::projects($site) !== []) {
+            $saved = app(DockerApps::class)->saveImages($server, $site);
+            $step->mergeMeta(['docker' => ['projects' => DockerApps::projects($site), 'images' => $saved['images']]]);
+            $lines = [...$lines, ...$saved['lines']];
+        }
+
+        if (filled($proxy = SetupItem::query()->where('site_id', $site->id)->where('key', 'reverse_proxy')->value('data')['target'] ?? null)) {
+            if ($probe === null) {
+                throw new RuntimeException("The settings {$site->domain} runs with could not be read on {$server->name}.");
+            }
+
+            // Recorded with the settings the site runs with, which is what its vhost on Vito is written from.
+            $probe['proxy'] = $proxy;
+            $step->mergeMeta(['probe' => $probe]);
+            $lines[] = "The vhost passes requests on to {$proxy}; the vhost on Vito does the same, with the rules of the old one.";
+        }
+
         $lines[] = 'Settings in Forge: '.($items->map(fn (SetupItem $item) => SetupAudit::CATALOG[$item->key]['label'] ?? $item->key)->implode(', ') ?: 'nothing beyond the defaults').'.';
         $lines[] = $probe
             ? 'PHP as it runs: '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes, ".count($probe['modules']).' extensions.'
@@ -940,9 +959,22 @@ class StepRunner
         }
 
         $backup = app(SiteBackup::class);
+        $sites = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get();
 
-        return Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
-            ->map(fn (Site $site) => $backup->takeOffline($site, $server))
+        // The images that were saved have to be the ones the containers run from now: an update of an application
+        // since then would start from an image that is not on the volume.
+        if ($sites->contains(fn (Site $site) => DockerApps::projects($site) !== [])) {
+            $now = app(ServerProbe::class)->read($server)['docker'] ?? throw new StepBlocked("{$server->name} did not tell which containers run on it. Nothing was stopped.");
+            $running = collect($now['projects'])->flatMap(fn (array $project) => array_column($project['containers'], 'image_id'))->unique();
+            $saved = $sites->flatMap(fn (Site $site) => array_column($this->captureOf($step, $site)?->metaValue('docker')['images'] ?? [], 'id'))->unique();
+
+            if ($running->diff($saved)->isNotEmpty() || count($now['projects']) !== $sites->sum(fn (Site $site) => count(DockerApps::projects($site)))) {
+                throw new StepBlocked('The containers on '.$server->name.' are not the ones that were recorded: an application was updated or added since. Sync the inventory, reopen "Record the settings" of the sites with Docker and run it again. Nothing was stopped.');
+            }
+        }
+
+        return $sites
+            ->map(fn (Site $site) => DockerApps::projects($site) !== [] ? app(DockerApps::class)->takeOffline($server, $site) : $backup->takeOffline($site, $server))
             ->implode("\n");
     }
 
@@ -1032,7 +1064,30 @@ class StepRunner
         // The site lives in Vito from here on; SpinupWP no longer knows it.
         $site->fill(['spinupwp_id' => null, 'vito_id' => $created->metaValue('remote_id')])->save();
 
+        // An application in Docker starts once its files are in place; its volumes and images came with the server.
+        $projects = $this->captureOf($step)?->metaValue('docker')['projects'] ?? [];
+        $started = $volume !== null && $projects !== []
+            ? app(DockerApps::class)->start($step->targetServer, $site, $projects, $path, TransferScript::sitePath($step->source_panel, $site), $this->sitePaths($step->targetServer))
+            : [];
+
+        if ($started !== []) {
+            return implode("\n", ["Restored {$restored['files']} files to {$path} from the volume.", ...$started]);
+        }
+
         return "Restored {$restored['files']} files and {$restored['tables']} database tables to {$path}".($volume ? ' from the volume' : '').'; the database credentials of the new server are in the configuration of the site.';
+    }
+
+    /**
+     * Where the directory of every site of a server was on its old panel, and where it is on Vito.
+     *
+     * @return array<string, string>
+     */
+    private function sitePaths(Server $server): array
+    {
+        $panel = MigrationStep::query()->where('target_server_id', $server->id)->where('type', StepType::CaptureSetup)->latest('id')->value('source_panel') ?? Panel::Forge;
+
+        return Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
+            ->mapWithKeys(fn (Site $site) => [TransferScript::sitePath($panel instanceof Panel ? $panel : Panel::from($panel), $site) => TransferScript::sitePath(Panel::Vito, $site)])->all();
     }
 
     /**
@@ -1076,6 +1131,10 @@ class StepRunner
             $sites = Site::query()->where('current_server_id', $server->id)->get();
             $measured = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)
                 ->whereIn('site_id', $sites->pluck('id'))->get()->sum(fn (MigrationStep $capture) => $capture->metaValue('measured')['bytes'] ?? 0);
+            // What Docker keeps outside the directories of the sites travels too: its volumes and the saved images.
+            $measured += array_sum(array_column(DockerApps::of($server)['volumes'] ?? [], 'bytes'))
+                + MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->whereIn('site_id', $sites->pluck('id'))->get()
+                    ->flatMap(fn (MigrationStep $capture) => $capture->metaValue('docker')['images'] ?? [])->unique('file')->sum('bytes');
             // Room for the sites as they were measured when their settings were recorded, their dumps, the configuration and growth since.
             $gigabytes = max(10, (int) ceil(max($measured, (int) $server->disk_used / 2) * 1.3 / 1024 ** 3) + 3);
 
@@ -1121,6 +1180,20 @@ class StepRunner
             $lines[] = $dumps[$site->domain] === null
                 ? "{$site->domain}: no database on this server."
                 : "{$site->domain}: {$dumps[$site->domain]['tables']} tables, ".bytes($dumps[$site->domain]['bytes']).'.';
+        }
+
+        // Databases that run in containers are dumped as a second copy, then every container stops: the volumes
+        // are copied from the disk and nothing may write to them from here on.
+        $stopped = $step->metaValue('docker_stopped') ?? [];
+
+        foreach (Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()->filter(fn (Site $site) => DockerApps::projects($site) !== []) as $site) {
+            if (! array_key_exists($site->domain, $stopped)) {
+                $stopped[$site->domain] = app(DockerApps::class)->dumpAndStop($server, $site);
+                $step->mergeMeta(['docker_stopped' => $stopped]);
+                $step->save();
+            }
+
+            $lines = [...$lines, ...$stopped[$site->domain]];
         }
 
         return implode("\n", [...$lines, 'The dumps lie next to the files of each site and are copied to the volume with them.']);
@@ -1200,11 +1273,45 @@ class StepRunner
             $lines[] = "{$site->domain}: ".number_format($copied['files']).' files'.($dump ? ", database with {$dump['tables']} tables" : ', no database').'.';
         }
 
+        // What Docker held outside the directories of the sites: every volume and every image that was saved.
+        if (($docker = DockerApps::of($server)) !== null && $docker['projects'] !== []) {
+            foreach ($docker['volumes'] as $volume) {
+                $copied = $progress['volumes'][$volume['name']] ?? throw new RuntimeException("The Docker volume {$volume['name']} was not copied to the volume.");
+
+                if ($copied['files'] < $copied['source']) {
+                    throw new RuntimeException("The volume holds {$copied['files']} files of the Docker volume {$volume['name']}, the disk of the server {$copied['source']}.");
+                }
+            }
+
+            $images = $sites->flatMap(fn (Site $site) => $this->captureOf($step, $site)?->metaValue('docker')['images'] ?? [])->unique('file');
+
+            foreach ($images as $image) {
+                if (($progress['images'][$image['file']] ?? null) !== $image['bytes']) {
+                    throw new RuntimeException("The image {$image['reference']} did not arrive on the volume as it was saved.");
+                }
+            }
+
+            $lines[] = 'Docker: '.count($docker['volumes']).' volumes ('.number_format(array_sum(array_column($progress['volumes'], 'files'))).' files) and '.$images->count().' images ('.bytes($images->sum('bytes')).').';
+        }
+
+        $mail = InboundMail::of($server);
+
+        if ($mail !== null) {
+            $lines[] = 'Mail: the configuration of Postfix and '.(int) $progress['mail'].' waiting messages.';
+        }
+
         $transfer->downloadConfiguration($server);
         $lines[] = ConfigBackup::verify($server);
 
-        $step->mergeMeta(['copy' => 'done', 'copied' => $progress['sites']]);
+        // Kept with the step: the rebuilt server is restored from this, whatever the inventory says by then.
+        $step->mergeMeta(['copy' => 'done', 'copied' => $progress['sites'], 'docker' => $docker, 'mail' => $mail]);
         $step->save();
+
+        // A server that accepts mail would accept it again once its own system runs, and lose it with the rebuild.
+        // It stays in the rescue system, where nothing of it runs; mail servers that send to it try again later.
+        if ($mail !== null) {
+            return implode("\n", [...$lines, 'Everything is on the volume and was checked against the disk of the server. The server stays in the rescue system until it is rebuilt, so that it accepts no mail it would lose; the sites stay offline.']);
+        }
 
         // Back to its own system, so the server is as it was, with its sites still offline, should the rebuild wait.
         $client->action($server, 'reboot');
@@ -1235,6 +1342,29 @@ class StepRunner
 
         // Forge servers carry settings of the web server that belong to no site.
         $extras = $step->source_panel === Panel::Forge ? rescue(fn () => app(VolumeTransfer::class)->restoreWebServerExtras($server), [], report: false) : [];
+
+        // Software the old panel knew nothing of comes back before the sites that need it.
+        $copy = $this->serverStep($step, StepType::CopyToVolume);
+
+        if (($docker = $copy?->metaValue('docker')) !== null && $docker['projects'] !== []) {
+            $extras = [...$extras, ...app(DockerApps::class)->restoreServer($server, $docker)];
+        }
+
+        if (($mail = $copy?->metaValue('mail')) !== null) {
+            $extras = [...$extras, ...app(InboundMail::class)->restore($server, $mail)];
+
+            if (! $step->metaValue('mail_port')) {
+                VitoClient::make()->allowPort($server, 'SMTP', 25);
+                $step->mergeMeta(['mail_port' => true]);
+                $step->save();
+            }
+
+            $extras[] = 'Mail: port 25 is open in the firewall, as a rule in Vito.';
+        }
+
+        if ($step->source_panel === Panel::Forge) {
+            $extras = [...$extras, ...app(VolumeTransfer::class)->restoreHome($server, $this->sitePaths($server))];
+        }
 
         return implode("\n", ['The volume is mounted on the rebuilt server at '.VolumeTransfer::MOUNT.', read-only and for root only.', ...$extras]);
     }

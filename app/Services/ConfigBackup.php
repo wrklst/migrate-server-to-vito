@@ -196,6 +196,46 @@ class ConfigBackup
     }
 
     /**
+     * What Forge wrote into the server block of a site that passes requests on to an application, and which of the
+     * additional domains of the site answered with it instead of redirecting to the main domain.
+     *
+     * Forge keeps the body of the server block in a file of its own that the vhost of every domain of the site
+     * includes. It is taken over as it is, without what the new vhost says itself: where the logs go, the rule
+     * that closes hidden files, and the directory Forge filled with its own rules.
+     *
+     * @return array{body: string, served: list<string>}|null Null when the backup has no such file for the site.
+     */
+    public static function proxied(Server $server, Site $site): ?array
+    {
+        $path = self::path($server);
+
+        if (! is_file($path)) {
+            return null;
+        }
+
+        $read = fn (string $file): string => Process::run(['tar', '-xzOf', $path, "./etc/nginx/{$file}"])->output();
+        $included = fn (string $vhost): ?string => preg_match('#include\s+(forge-conf/\d+/site\.conf);#', $vhost, $found) === 1 ? $found[1] : null;
+
+        $file = $included($read("sites-available/{$site->domain}"));
+        $body = $file === null ? '' : $read($file);
+
+        if (trim($body) === '' || ! str_contains($body, 'proxy_pass')) {
+            return null;
+        }
+
+        $body = (string) preg_replace([
+            '/^[ \t]*include\s+forge-conf\/[^;]*;[ \t]*\n?/m',
+            '/^[ \t]*(access_log|error_log|index|root|server_tokens)\s[^;]*;[ \t]*\n?/m',
+            '/^[ \t]*location\s+~\s+\/\\\.\(\?!well-known\)\.\*\s*\{[^}]*\}[ \t]*\n?/m',
+        ], '', $body);
+
+        return [
+            'body' => trim($body),
+            'served' => array_values(array_filter($site->additional_domains ?? [], fn (string $alias) => $included($read("sites-available/{$alias}")) === $file)),
+        ];
+    }
+
+    /**
      * The certificate a site had on the server, from the backup, when it can still serve the site: it is valid for
      * some days to come and covers every hostname of the site.
      *

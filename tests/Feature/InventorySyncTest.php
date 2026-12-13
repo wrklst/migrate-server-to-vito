@@ -137,7 +137,7 @@ test('forge servers and sites of every organization are read', function () {
     expect($setup(forSite: true))->toBe([
         'domains' => 'automatic', 'php' => 'automatic', 'https' => 'automatic', 'database' => 'automatic',
         'cron' => 'automatic', 'git' => 'automatic', 'zero_downtime' => 'automatic', 'workers' => 'automatic', 'unreadable' => 'unsupported',
-    ])->and($setup(forSite: false))->toBe(['background_processes' => 'unsupported', 'server_cron' => 'unsupported'])
+    ])->and($setup(forSite: false))->toBe(['background_processes' => 'unsupported', 'inspected' => 'automatic', 'server_cron' => 'unsupported'])
         // A process in the directory of the site belongs to the site; one that points elsewhere stays with the server.
         ->and(SetupItem::query()->firstWhere('key', 'workers')->data['processes'])->toBe([['command' => 'php8.4 artisan horizon', 'directory' => '/home/forge/app.example/current', 'processes' => 2]])
         ->and(SetupItem::query()->firstWhere('key', 'background_processes')->detail)->toContain('laravel-echo-server')->not->toContain('horizon')

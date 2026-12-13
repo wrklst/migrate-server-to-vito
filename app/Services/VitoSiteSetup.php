@@ -77,6 +77,23 @@ class VitoSiteSetup
             $lines[] = $this->ensureCertificate($site, $target);
         }
 
+        // A site whose vhost passed requests on to an application keeps doing so, with the rules it had for that.
+        if (filled($probe['proxy'] ?? null)) {
+            $proxied = ConfigBackup::proxied($source, $site)
+                ?? throw new StepBlocked("{$site->domain} passes requests on to {$probe['proxy']}, and the rules of its old vhost are not in the configuration backup of {$source->name}.");
+
+            $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->proxyVhost($site, $root, $proxied, $certificates)."\nVHOST\nnginx -t && systemctl reload nginx");
+            $lines[] = "Nginx vhost written: HTTPS, redirect from HTTP, and requests are passed on to {$probe['proxy']} with the rules of the old vhost"
+                .($proxied['served'] ? '; '.implode(', ', $proxied['served']).' '.(count($proxied['served']) === 1 ? 'answers' : 'answer').' with the same application, as before' : '').'.';
+
+            if (str_starts_with($certificates, self::CARRIED_OVER)) {
+                $lines[] = $this->replaceCarriedOverCertificate($site, $target, $root)
+                    ?? '! A new certificate could not be issued yet. The site keeps running on the one it had; the last step asks for it again.';
+            }
+
+            return $lines;
+        }
+
         $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->vhost($site, $user, $root, $php, $cache, $rules, $probe, $certificates, $protected, $routing = ConfigBackup::routing($source, $site))."\nVHOST\nnginx -t && systemctl reload nginx");
         $lines[] = 'Nginx vhost written: HTTPS, redirects from HTTP and from the additional domains'
             .(($rules['xmlrpc_protected'] ?? false) ? ', XML-RPC blocked' : '')
@@ -634,6 +651,67 @@ class VitoSiteSetup
                 fastcgi_buffer_size 32k;
         {$cacheDirectives}
             }
+        }
+        NGX;
+    }
+
+    /**
+     * The vhost of a site that passes requests on to an application on the same server, such as one in Docker.
+     *
+     * @param  array{body: string, served: list<string>}  $proxied
+     */
+    private function proxyVhost(Site $site, string $path, array $proxied, string $certificates): string
+    {
+        $all = implode(' ', $site->hostnames());
+        $served = implode(' ', [$site->domain, ...$proxied['served']]);
+        $redirected = implode(' ', array_values(array_diff($site->additional_domains ?? [], $proxied['served'])));
+        $ssl = "ssl_certificate {$certificates}/fullchain.pem;\n    ssl_certificate_key {$certificates}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;";
+        $verification = 'location ^~ /.well-known/vito/ { allow all; auth_basic off; default_type text/plain; add_header Cache-Control "no-store" always; alias '.self::VERIFY.'/; try_files $uri =404; }';
+        $body = implode("\n", array_map(fn (string $line) => $line === '' ? '' : "    {$line}", explode("\n", $proxied['body'])));
+
+        $aliasServer = $redirected === '' ? '' : <<<NGX
+
+        server {
+            listen 443 ssl;
+            listen [::]:443 ssl;
+            http2 on;
+            server_name {$redirected};
+            {$ssl}
+            return 301 https://{$site->domain}\$request_uri;
+        }
+
+        NGX;
+
+        return <<<NGX
+        # {$site->domain}. Written by the Vito migrator; vhost generation is switched off for this site in Vito,
+        # because the site passes requests on to an application with rules of its own.
+        server {
+            listen 80;
+            listen [::]:80;
+            server_name {$all};
+
+            location ^~ /.well-known/acme-challenge/ { root {$path}; allow all; try_files \$uri =404; }
+            {$verification}
+            location / { return 301 https://\$host\$request_uri; }
+        }
+        {$aliasServer}
+        server {
+            listen 443 ssl;
+            listen [::]:443 ssl;
+            http2 on;
+            server_name {$served};
+            root {$path};
+            {$ssl}
+
+            access_log /var/log/nginx/{$site->domain}-access.log;
+            error_log  /var/log/nginx/{$site->domain}-error.log error;
+
+            location ^~ /.well-known/acme-challenge/ { allow all; try_files \$uri =404; }
+            {$verification}
+            location ~ /\\.(?!well-known).* { deny all; }
+
+            # From here on: as the vhost of the old server had it.
+        {$body}
         }
         NGX;
     }

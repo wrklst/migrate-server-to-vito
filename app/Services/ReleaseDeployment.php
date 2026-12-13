@@ -139,7 +139,7 @@ class ReleaseDeployment
      *
      * @param  list<string>  $shared
      */
-    public static function adoptForgeCommands(array $shared, string $path, string $forgeRelease): string
+    public static function adoptForgeCommands(array $shared, string $path, string $forgeRelease, ?string $oldPath = null): string
     {
         $base = rtrim($path, '/').'/'.self::DIRECTORY;
         $staged = "{$base}/forge";
@@ -149,6 +149,13 @@ class ReleaseDeployment
         foreach ($shared as $item) {
             $name = rtrim($item, '/');
             $lines[] = "if [ -e \"{$staged}/{$name}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$name}\")\" && rm -rf \"{$base}/shared/{$name}\" && mv \"{$staged}/{$name}\" \"{$base}/shared/{$name}\"; fi";
+        }
+
+        // An .env that names a file of the installation by its full path, such as an SQLite database in the storage
+        // directory, names where that file is now.
+        if ($oldPath !== null) {
+            $old = preg_quote(rtrim($oldPath, '/'), '#');
+            $lines[] = "if [ -f {$base}/shared/.env ]; then sed -i -E -e 's#{$old}/(current|releases/[0-9A-Za-z_.-]+)\\b#{$base}/current#g' -e 's#{$old}/#{$base}/shared/#g' {$base}/shared/.env; fi";
         }
 
         return implode("\n", [...$lines, self::linkCommands($shared, $release, $base), "rm -rf {$staged}", "ln -sfn {$release} {$base}/current"]);

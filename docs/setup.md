@@ -34,7 +34,35 @@ states:
 | Zero-downtime deployments | The site becomes one that is updated in place. Switch on modern deployment in Vito if deployments have to stay free of downtime |
 | Background processes in the directory of a site | Workers of the site in Vito, created at the end |
 | Background processes and scheduled jobs that belong to no site on the server | Not carried over: they run scripts or software installed on the old machine by hand, or belong to a site that lives on another server |
-| Wildcard domains, redirect rules, security rules, PostgreSQL, Node applications, maintenance mode | Not carried over |
+| Applications in Docker (Compose projects in the directory of a site) | Carried over with the volume strategy: Docker is installed on the rebuilt server, every named volume is copied from the disk as it is, every image a container was made from travels as a file, and the project is started in the directory of the site on Vito. See "Docker" below |
+| A vhost that passes requests on (`proxy_pass`) | The body of the server block Forge wrote is taken over as it is; domains of the site that answered with it keep doing so |
+| Postfix that accepts mail for domains | Installed again with the configuration, lookup tables and delivery programs of the old server; waiting mail is queued again; port 25 is opened as a firewall rule in Vito |
+| Wildcard domains, redirect rules, security rules, PostgreSQL, Node applications, maintenance mode, a PHP vhost that passes some addresses on to another service | Not carried over |
+
+### Docker
+
+Forge does not know what runs in Docker, so every Forge server is asked over SSH when the inventory is read
+(`App\Services\ServerProbe`). A server that never answered is not wiped. What stops a server:
+
+- a container that was started without Docker Compose,
+- a Compose project or a mounted directory outside the directory of every site,
+- a port that is published to every network (Docker opens it past the firewall),
+- a volume that is not a plain local volume.
+
+What happens, step by step:
+
+| Step | For Docker |
+| --- | --- |
+| Record the settings of the running site | Every image of the site is written to a file on the old server (`docker save`), while the site runs. Needs free disk space of about 70 % of the image size |
+| Take the sites offline | Checks that the containers still run from the images that were saved. Stops the containers that serve the application, leaves databases and caches running, and sets every container to `restart=no`, so nothing starts again on the old server |
+| Dump the databases | PostgreSQL, MySQL and MariaDB in containers are dumped as a second copy; then every container stops |
+| Copy to the volume | The rescue system copies `/var/lib/docker/volumes/<name>/_data` of every volume, the saved images and the dumps, and compares file counts |
+| Attach the volume to the rebuilt server | Installs Docker, creates the volumes with their Compose labels and fills them, loads the images. A volume is filled once only |
+| Restore the site | Starts the project with `docker compose up -d` in its new directory and waits until every container is up and healthy. Mounted directories keep the owners they had inside the containers; scripts and Compose files that named the old directory by its full path name the new one |
+
+Docker is operated by root (or the `vito` user with sudo) on the rebuilt server. The user of a site owns the
+files of its project and cannot talk to Docker. Scripts that lay in the home directory of the `forge` user beside
+the sites are copied to `/home/vito/from-old-server`, with the paths of the sites adjusted.
 
 ## Adding support
 

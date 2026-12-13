@@ -204,7 +204,7 @@ class SiteBackup
         if ($shared !== null && $forgeRelease !== null) {
             $base = $path.'/'.ReleaseDeployment::DIRECTORY;
             $target = "{$base}/forge";
-            $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease);
+            $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease, TransferScript::sitePath(Panel::Forge, $site));
             $php = '/usr/bin/php'.VitoServices::phpVersion();
             $volumeHome = $volume !== null ? "{$volume['mount']}/home" : '';
             $refresh = <<<BASH

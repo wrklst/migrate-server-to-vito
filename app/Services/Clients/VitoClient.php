@@ -306,6 +306,14 @@ class VitoClient extends ApiClient
     /**
      * Stop Vito from rewriting the vhost of a site, for sites whose vhost is written by the migrator.
      */
+    /**
+     * Open a port for everybody, as a firewall rule Vito knows and shows.
+     */
+    public function allowPort(Server $server, string $name, int $port, string $protocol = 'tcp'): void
+    {
+        $this->forServer($server)->post('firewall-rules', ['name' => $name, 'type' => 'allow', 'protocol' => $protocol, 'port' => (string) $port, 'source_any' => true])->throw();
+    }
+
     public function disableVhostGeneration(Server $server, int $siteId): void
     {
         $this->forServer($server)->put("sites/{$siteId}/vhost-generation", ['vhost_generation_enabled' => false]);

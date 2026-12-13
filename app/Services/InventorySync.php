@@ -162,6 +162,8 @@ class InventorySync
             $serverProcesses = $client->optional($data['organization'], (int) $data['id'], 'background-processes');
             $claimedJobIds = [];
             $claimedProcessIds = [];
+            // What Forge does not know of: Docker, a mail server, vhosts that pass requests on.
+            $host = app(ServerProbe::class)->read($server);
 
             foreach ($client->sites($data['organization'], (int) $data['id']) as $siteData) {
                 $site = Site::query()->firstOrNew(['domain' => strtolower($siteData['name'])]);
@@ -224,6 +226,7 @@ class InventorySync
                     'redirects' => $client->optional($data['organization'], (int) $data['id'], "sites/{$siteData['id']}/redirect-rules"),
                     'security' => $client->optional($data['organization'], (int) $data['id'], "sites/{$siteData['id']}/security-rules"),
                     'jobs' => $jobs,
+                    'host' => $host,
                 ]);
 
                 $siteCount++;
@@ -232,6 +235,7 @@ class InventorySync
             $this->audit->forgeServer($server, $data, [
                 'processes' => $serverProcesses === null ? null : array_values(array_filter($serverProcesses, fn (array $process) => ! in_array($process['id'], $claimedProcessIds))),
                 'jobs' => $this->serverWideJobs($serverJobs, $claimedJobIds),
+                'host' => $host,
             ]);
         }
 

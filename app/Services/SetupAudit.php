@@ -45,6 +45,11 @@ class SetupAudit
         'server_cron' => ['label' => 'Server-wide scheduled jobs', 'outcome' => 'Scheduled jobs that do not belong to a site on the same server are not recreated: they run scripts or software that was installed on the old machine by hand.'],
         'postgres' => ['label' => 'PostgreSQL', 'outcome' => 'The copy commands only export and import MySQL and MariaDB databases.'],
         'timezone' => ['label' => 'Server timezone', 'outcome' => 'Set on the rebuilt server by the command that also authorizes the Vito key.'],
+        'docker' => ['label' => 'Docker', 'outcome' => 'Docker is installed on the rebuilt server. Every image a container was made from travels as a file, and every named volume is copied as it is, so the applications start from what they had without asking a registry.'],
+        'docker_app' => ['label' => 'Application in Docker', 'outcome' => 'The Compose project comes back in the directory of the site on Vito and is started there once its volumes and images are in place. Its containers stop before the copy and do not start by themselves on the old server again.'],
+        'reverse_proxy' => ['label' => 'Vhost passes requests on', 'outcome' => 'A vhost that hands every request to an application does the same on Vito, with the rules the old vhost had for it (headers, rewrites of responses, redirects). A vhost that runs PHP and passes only some addresses on is not carried over yet.'],
+        'inbound_mail' => ['label' => 'Mail server that accepts mail', 'outcome' => 'Postfix is installed on the rebuilt server with the configuration, the lookup tables and the delivery programs of the old one, mail that was still waiting is taken along, and port 25 is opened in the firewall through Vito.'],
+        'inspected' => ['label' => 'Looked at over SSH', 'outcome' => 'What runs on the server beside what its panel manages was read from the server itself.'],
         'unreadable' => ['label' => 'Could not be inspected', 'outcome' => 'Part of the setup could not be read from the old panel, so it is unknown whether something would be lost.'],
     ];
 
@@ -219,6 +224,30 @@ class SetupAudit
             $items[] = $this->item('unreadable', SetupSupport::Unsupported, 'Redirect rules, security rules or scheduled jobs of the site could not be read from Forge.');
         }
 
+        // What the server itself told. Where it did not answer this time, what it told before stays.
+        if (array_key_exists('host', $extras) && $extras['host'] === null) {
+            foreach (SetupItem::query()->where('site_id', $site->id)->whereIn('key', ['docker_app', 'reverse_proxy'])->get() as $kept) {
+                $items[] = $this->item($kept->key, $kept->support, $kept->detail, $kept->data);
+            }
+        } elseif (($host = $extras['host'] ?? null) !== null) {
+            $projects = array_values(array_filter($host['docker']['projects'] ?? [], fn (array $project) => $project['directory'] === $path || str_starts_with($project['directory'], "{$path}/")));
+
+            if ($projects !== []) {
+                $items[] = $this->item('docker_app', SetupSupport::Automatic, collect($projects)->map(fn (array $project) => "{$project['name']} in ".ltrim(substr($project['directory'], strlen($path)), '/').': '
+                    .collect($project['containers'])->map(fn (array $container) => "{$container['service']} ({$container['image']})")->implode(', '))->implode("\n"), [
+                        'projects' => array_map(fn (array $project) => [...$project, 'directory' => ltrim(substr($project['directory'], strlen($path)), '/'), 'config_files' => array_map(fn (string $file) => ltrim(substr($file, strlen($project['directory'])), '/'), $project['config_files'])], $projects),
+                    ]);
+            }
+
+            if (($proxy = $host['proxies'][(string) $site->forge_id] ?? null) !== null) {
+                // A vhost that hands everything to an application is taken over as it is. One that runs PHP and
+                // passes only some addresses on is written for PHP on Vito, without those addresses.
+                $items[] = $proxy['php']
+                    ? $this->item('reverse_proxy', SetupSupport::Unsupported, "Next to PHP, some requests go to {$proxy['target']}", ['target' => $proxy['target'], 'php' => true])
+                    : $this->item('reverse_proxy', SetupSupport::Automatic, "→ {$proxy['target']}", ['target' => $proxy['target']]);
+            }
+        }
+
         $this->store($site->currentServer, $site, $items);
     }
 
@@ -256,7 +285,47 @@ class SetupAudit
             $items[] = $this->item('unreadable', SetupSupport::Unsupported, 'Background processes or scheduled jobs of the server could not be read from Forge.');
         }
 
+        if (array_key_exists('host', $extras)) {
+            $items = [...$items, ...$this->host($server, $extras['host'])];
+        }
+
         $this->store($server, null, $items);
+    }
+
+    /**
+     * What the server itself told about software its panel does not manage. A server that does not answer keeps
+     * what it told before; one that never answered is not known well enough to be wiped.
+     *
+     * @param  array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, proxies: array<string, array{target: string, php: bool}>}|null  $host
+     * @return list<array{key: string, support: SetupSupport, detail: ?string, data: ?array<string, mixed>}>
+     */
+    private function host(Server $server, ?array $host): array
+    {
+        if ($host === null) {
+            $kept = SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['inspected', 'docker', 'inbound_mail'])->get();
+
+            return $kept->isEmpty()
+                ? [$this->item('unreadable', SetupSupport::Unsupported, 'The server did not answer over SSH, so it is unknown whether Docker, a mail server or other software runs on it beside what Forge manages.')]
+                : $kept->map(fn (SetupItem $item) => $this->item($item->key, $item->support, $item->detail, $item->data))->all();
+        }
+
+        $items = [$this->item('inspected', SetupSupport::Automatic, 'Docker: '.($host['docker'] ? $host['docker']['version'] : 'not installed').'. Mail from outside: '.($host['mail'] ? implode(', ', $host['mail']['domains']) : 'not accepted').'.')];
+
+        if (($docker = $host['docker']) !== null && ($docker['projects'] !== [] || $docker['loose'] !== [])) {
+            $obstacles = ServerProbe::obstacles($docker, Site::query()->where('current_server_id', $server->id)->get()->map(fn (Site $site) => TransferScript::sitePath($server->panel, $site))->all());
+            $summary = count($docker['projects']).' Compose '.(count($docker['projects']) === 1 ? 'project' : 'projects').' ('.implode(', ', array_column($docker['projects'], 'name')).'), '
+                .count($docker['volumes']).' volumes ('.bytes(array_sum(array_column($docker['volumes'], 'bytes'))).'), '
+                .count($docker['images']).' images ('.bytes(array_sum(array_column($docker['images'], 'bytes'))).").\nDocker {$docker['version']}, Compose {$docker['compose']}.";
+
+            $items[] = $this->item('docker', $obstacles === [] ? SetupSupport::Automatic : SetupSupport::Unsupported, trim($summary."\n".implode("\n", $obstacles)), $docker);
+        }
+
+        if (($mail = $host['mail']) !== null) {
+            $items[] = $this->item('inbound_mail', SetupSupport::Automatic, 'Accepts mail for '.implode(', ', $mail['domains']).' as '.($mail['hostname'] ?? '?')
+                .($mail['programs'] ? ' and hands it to '.implode(', ', $mail['programs']) : '').'.', $mail);
+        }
+
+        return $items;
     }
 
     /**

@@ -411,7 +411,7 @@ test('the copy commands for a forge site dump its database and update its env fi
         ->assertSee('/home/forge/app.example/ vito@203.0.113.20:migrate-app.example/files/', false)
         ->assertSee("ssh vito@203.0.113.20 -t 'sudo bash migrate-app.example.sh'")
         ->assertDontSee('root@', false)
-        ->assertSee('s/^DB_DATABASE=.*/DB_DATABASE=forge/', false);
+        ->assertSee('s/^DB_DATABASE=.*/DB_DATABASE=appexample/', false);
 });
 
 test('a rebuilt server is added to vito with the services it ran before', function () {

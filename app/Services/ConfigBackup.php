@@ -152,7 +152,20 @@ class ConfigBackup
             return null;
         }
 
-        $vhost = Process::run(['tar', '-xzOf', $path, "./etc/nginx/sites-available/{$site->domain}/{$site->domain}"])->output();
+        $read = fn (string $file): string => Process::run(['tar', '-xzOf', $path, "./etc/nginx/{$file}"])->output();
+
+        // SpinupWP keeps the vhost of a site in a directory of its name, Forge in a file of its name that includes
+        // the body of the server block from another file.
+        $vhost = $read("sites-available/{$site->domain}/{$site->domain}");
+
+        if (trim($vhost) === '') {
+            $vhost = $read("sites-available/{$site->domain}");
+
+            if (preg_match('#include\s+(forge-conf/\d+/site\.conf);#', $vhost, $included) === 1) {
+                $vhost .= "\n".$read($included[1]);
+            }
+        }
+
         $vhost = (string) preg_replace('/#[^\n]*/', '', $vhost);
 
         if (trim($vhost) === '') {

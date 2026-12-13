@@ -51,6 +51,15 @@ class VolumeTransfer
         $path = TransferScript::sitePath(Panel::SpinupWp, $site);
         $file = dirname($path).'/'.self::DUMP;
         $wordpress = TransferScript::webRoot(Panel::SpinupWp, $site);
+        $user = $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
+        $prepare = 'true';
+
+        // On a Forge server all sites share one home directory; their dumps lie side by side in a directory of their own.
+        if ($server->panel === Panel::Forge) {
+            $file = self::forgeDump($site);
+            $user = $site->site_user ?: TransferScript::loginUser(Panel::Forge);
+            $prepare = 'mkdir -p '.dirname($file).' && chmod 700 '.dirname($file);
+        }
         $export = $site->is_wordpress
             ? "cd {$wordpress} && wp db export - --single-transaction --skip-plugins --skip-themes"
             : SiteBackup::mysql('mysqldump --single-transaction --no-tablespaces', $database).' '.escapeshellarg($database['name']);
@@ -61,6 +70,7 @@ class VolumeTransfer
         $script = <<<BASH
         set -o pipefail
         umask 077
+        {$prepare}
         TABLES=\$({$count})
         {$export} | gzip -c > {$file}.part || { rm -f {$file}.part; echo "dump-failed"; exit 0; }
         gzip -t {$file}.part || { rm -f {$file}.part; echo "dump-damaged"; exit 0; }
@@ -71,7 +81,7 @@ class VolumeTransfer
         BASH;
 
         $output = Process::timeout(3 * 3600)->input($script)->run(
-            $this->ssh($server, $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp)).' bash -s'
+            $this->ssh($server, $user).' bash -s'
         )->throw()->output();
 
         if (preg_match('/tables=(\d+) created=(\d+) ended=(\d+) bytes=(\d+)/', $output, $found) !== 1) {
@@ -85,6 +95,14 @@ class VolumeTransfer
         }
 
         return ['tables' => $created, 'bytes' => $bytes];
+    }
+
+    /**
+     * Where the dump of a site lies on a Forge server until the rescue system fetches it.
+     */
+    public static function forgeDump(Site $site): string
+    {
+        return '/home/'.($site->site_user ?: TransferScript::loginUser(Panel::Forge))."/.vito-migrator/{$site->domain}.sql.gz";
     }
 
     /**
@@ -183,13 +201,125 @@ class VolumeTransfer
     }
 
     /**
+     * The same program for a Forge server. Forge keeps every site in the home directory of one user and, with
+     * zero-downtime deployments, several releases of it; only the live release travels, with what lies beside the
+     * releases. What else is in that home directory (keys, scripts, tool configuration) is kept on the volume too.
+     *
+     * @param  Collection<int, Site>  $sites
+     */
+    public function forgeCopyScript(Collection $sites, int $volumeId, string $user): string
+    {
+        $device = self::device($volumeId);
+        $domains = $sites->pluck('domain')->implode(' ');
+        $dump = self::DUMP;
+        $excludes = $sites->map(fn (Site $site) => "--exclude=/{$site->domain}")->implode(' ');
+
+        return <<<BASH
+        #!/bin/bash
+        # Written by the Vito migrator. Runs in the Hetzner rescue system.
+        set -uo pipefail
+        exec > /root/vito-copy.log 2>&1
+        fail() { echo "FAILED: \$1"; echo failed > /root/vito-copy.state; exit 1; }
+        echo running > /root/vito-copy.state
+
+        VOLUME={$device}
+        [ -b "\$VOLUME" ] || fail "the volume is not attached"
+
+        # The disk of the server: the largest ext4 file system that is not the volume.
+        DISK=\$(lsblk -blnpo NAME,FSTYPE,SIZE | awk '\$2=="ext4"{print \$3" "\$1}' | grep -v " \$(readlink -f "\$VOLUME")\$" | sort -n | tail -n 1 | cut -d' ' -f2)
+        [ -n "\$DISK" ] || fail "the disk of the server was not found"
+
+        mkdir -p /mnt/old /mnt/volume
+        mountpoint -q /mnt/old || mount -o ro "\$DISK" /mnt/old || fail "the disk of the server cannot be mounted"
+        mountpoint -q /mnt/volume || mount "\$VOLUME" /mnt/volume || fail "the volume cannot be mounted"
+        HOME_DIR=/mnt/old/home/{$user}
+        [ -d "\$HOME_DIR" ] || fail "the disk has no /home/{$user} directory"
+
+        # Only root gets at what is on the volume.
+        chown root:root /mnt/volume && chmod 700 /mnt/volume
+        mkdir -p /mnt/volume/sites
+
+        for domain in {$domains}; do
+            SRC="\$HOME_DIR/\$domain"
+            [ -d "\$SRC" ] || fail "\$domain has no directory on the disk"
+            mkdir -p "/mnt/volume/sites/\$domain/files"
+            FILTER=(); SOURCE=0
+            if [ -L "\$SRC/current" ] && [ -d "\$SRC/releases" ]; then
+                LIVE=\$(basename "\$(readlink "\$SRC/current")")
+                [ -d "\$SRC/releases/\$LIVE" ] || fail "the live release of \$domain was not found"
+                FILTER=(--include="/releases/\$LIVE/***" --exclude='/releases/*' --exclude=/current)
+                SOURCE=\$(( \$(find "\$SRC" -path "\$SRC/releases" -prune -o ! -type d -print | grep -cvx "\$SRC/current") + \$(find "\$SRC/releases/\$LIVE" ! -type d | wc -l) ))
+                echo "\$LIVE" > "/mnt/volume/sites/\$domain/live-release"
+            else
+                SOURCE=\$(find "\$SRC" ! -type d | wc -l)
+            fi
+            rsync -aH --numeric-ids --delete "\${FILTER[@]}" "\$SRC/" "/mnt/volume/sites/\$domain/files/" || fail "copying \$domain"
+            [ -f "\$HOME_DIR/.vito-migrator/\$domain.sql.gz" ] && cp -p "\$HOME_DIR/.vito-migrator/\$domain.sql.gz" "/mnt/volume/sites/\$domain/{$dump}"
+            echo "SITE \$domain files=\$(find "/mnt/volume/sites/\$domain/files" ! -type d | wc -l) source=\$SOURCE dump=\$(stat -c %s "/mnt/volume/sites/\$domain/{$dump}" 2>/dev/null || echo 0)"
+        done
+
+        # What else the user of the sites had: keys, scripts, the configuration of tools. Not the sites again.
+        mkdir -p /mnt/volume/home
+        rsync -aH --numeric-ids --delete {$excludes} --exclude=/.vito-migrator --exclude=/.cache --exclude=/.npm --exclude=/.composer/cache "\$HOME_DIR/" /mnt/volume/home/ || fail "copying the home directory"
+
+        # The whole configuration stays on the volume, and what the migration needs of it goes into an archive.
+        rsync -aH --numeric-ids --delete /mnt/old/etc/ /mnt/volume/etc/ || fail "copying /etc"
+        mkdir -p /mnt/volume/var/spool && rsync -aH --numeric-ids --delete /mnt/old/var/spool/cron/ /mnt/volume/var/spool/cron/ 2>/dev/null
+
+        B=\$(mktemp -d); mkdir -p \$B/etc \$B/runtime \$B/sites
+        for path in nginx php mysql redis supervisor cron.d crontab logrotate.d ssh/sshd_config sysctl.conf sysctl.d security/limits.conf fail2ban ufw memcached.conf; do
+            [ -e "/mnt/old/etc/\$path" ] && mkdir -p "\$B/etc/\$(dirname "\$path")" && cp -a "/mnt/old/etc/\$path" "\$B/etc/\$path"
+        done
+        # Forge keeps certificates and keys below /etc/nginx/ssl; the archive holds them per site, not twice.
+        rm -rf "\$B/etc/nginx/ssl"
+        for file in /mnt/old/var/spool/cron/crontabs/*; do [ -f "\$file" ] && cp "\$file" "\$B/runtime/crontab-\$(basename "\$file").txt"; done
+        cat /mnt/old/etc/timezone > \$B/runtime/time.txt 2>/dev/null
+
+        for domain in {$domains}; do
+            mkdir -p "\$B/sites/\$domain"
+            for file in .env auth.json; do [ -f "\$HOME_DIR/\$domain/\$file" ] && cp -a "\$HOME_DIR/\$domain/\$file" "\$B/sites/\$domain/"; done
+            grep -rl -- "\$domain" /mnt/old/etc/nginx /mnt/old/etc/supervisor 2>/dev/null | grep -v '/ssl/' | sed 's#^/mnt/old##' > "\$B/sites/\$domain/config-files.txt"
+
+            for file in \$(sed 's#^#/mnt/old#' "\$B/sites/\$domain/config-files.txt" | xargs -r grep -hoE "auth_basic_user_file[[:space:]]+[^;]+" 2>/dev/null | awk '{print \$2}' | sort -u); do
+                [ -f "/mnt/old\$file" ] && cp "/mnt/old\$file" "\$B/sites/\$domain/htpasswd" && break
+            done
+
+            # The certificate the vhost of the site names, with its key.
+            VHOST="/mnt/old/etc/nginx/sites-available/\$domain"
+            # Forge writes it into the vhost itself or into the site.conf the vhost includes.
+            INCLUDED=\$(grep -hoE "include[[:space:]]+forge-conf/[0-9]+/site.conf" "\$VHOST" 2>/dev/null | awk '{print "/mnt/old/etc/nginx/"\$2}' | head -n 1)
+            CRT=\$(grep -hoE "ssl_certificate[[:space:]]+[^;]+" "\$VHOST" \$INCLUDED 2>/dev/null | awk '{print \$2}' | head -n 1)
+            KEY=\$(grep -hoE "ssl_certificate_key[[:space:]]+[^;]+" "\$VHOST" \$INCLUDED 2>/dev/null | awk '{print \$2}' | head -n 1)
+            if [ -f "/mnt/old\$CRT" ] && [ -f "/mnt/old\$KEY" ]; then
+                mkdir -p "\$B/sites/\$domain/certificate" && cp "/mnt/old\$CRT" "\$B/sites/\$domain/certificate/fullchain.pem" && cp "/mnt/old\$KEY" "\$B/sites/\$domain/certificate/privkey.pem"
+            fi
+        done
+
+        mkdir -p /mnt/volume/config
+        tar -czf /mnt/volume/config/config-backup.tar.gz -C \$B . || fail "writing the configuration archive"
+        cp /mnt/volume/config/config-backup.tar.gz /root/config-backup.tar.gz && chmod 600 /root/config-backup.tar.gz
+        rm -rf \$B
+
+        sync
+        umount /mnt/volume || fail "the volume cannot be unmounted"
+        umount /mnt/old
+        echo "COPIED"
+        echo done > /root/vito-copy.state
+        BASH;
+    }
+
+    /**
      * Start the copy in the rescue system. It keeps running when the connection drops.
      *
      * @param  Collection<int, Site>  $sites
      */
     public function startCopy(Server $server, Collection $sites, int $volumeId): void
     {
-        Process::timeout(120)->input($this->copyScript($sites, $volumeId))->run(
+        $script = $server->panel === Panel::Forge
+            ? $this->forgeCopyScript($sites, $volumeId, TransferScript::loginUser(Panel::Forge))
+            : $this->copyScript($sites, $volumeId);
+
+        Process::timeout(120)->input($script)->run(
             $this->rescue($server)." 'cat > /root/vito-copy.sh && chmod 700 /root/vito-copy.sh && rm -f /root/vito-copy.state && (nohup /root/vito-copy.sh > /dev/null 2>&1 &) && sleep 1 && echo started'"
         )->throw();
     }

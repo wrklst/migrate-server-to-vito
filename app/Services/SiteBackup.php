@@ -254,6 +254,21 @@ class SiteBackup
      */
     public function takeOffline(Site $site, Server $server): string
     {
+        // A Laravel application on a Forge server has a maintenance mode of its own. Its queue workers finish the
+        // job they are on and take no new one, so nothing is written while the databases are dumped.
+        if ($server->panel === Panel::Forge) {
+            $live = TransferScript::livePath(Panel::Forge, $site);
+            $php = preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? "php{$site->php_version}" : 'php';
+            $script = "cd {$live} 2>/dev/null && [ -f artisan ] || { echo not-laravel; exit 0; }\n{$php} artisan down --retry=60 > /dev/null 2>&1 && echo offline\n({$php} artisan horizon:pause || {$php} artisan queue:restart) > /dev/null 2>&1 || true";
+            $output = Process::timeout(120)->input($script)->run($this->sshCommand($server, $site->site_user ?: TransferScript::loginUser(Panel::Forge)).' bash -s')->throw()->output();
+
+            return match (true) {
+                str_contains($output, 'offline') => "{$site->domain} is in maintenance mode (503); its queue is paused.",
+                str_contains($output, 'not-laravel') => "{$site->domain} is not a Laravel application and stays reachable until the server is rebuilt. Changes made until then are not in the backup.",
+                default => throw new RuntimeException("{$site->domain} could not be put into maintenance mode."),
+            };
+        }
+
         if (! $site->is_wordpress) {
             return "{$site->domain} is not a WordPress site and stays reachable until the server is rebuilt. Changes made until then are not in the backup.";
         }

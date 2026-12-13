@@ -56,7 +56,9 @@ class Site extends Model
      */
     public function systemUser(): string
     {
-        $user = str($this->site_user ?: $this->domain)->lower()->replaceMatches('/[^a-z0-9_]/', '')->limit(30, '');
+        // Forge runs all sites of a server as the user "forge". On Vito every site gets a user of its own, named
+        // after its domain.
+        $user = str($this->site_user && $this->site_user !== 'forge' ? $this->site_user : $this->domain)->lower()->replaceMatches('/[^a-z0-9_]/', '')->limit(30, '');
 
         return $user->match('/^[a-z_]/')->isEmpty() ? $user->prepend('s_')->limit(30, '')->toString() : $user->toString();
     }

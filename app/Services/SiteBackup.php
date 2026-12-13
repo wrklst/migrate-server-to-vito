@@ -212,7 +212,7 @@ class SiteBackup
         rsync -a --delete \$FILES_FROM/ {$target}/
         {$restoreGit}
         {$adopt}
-        FILES=\$(find {$counted} ! -type d ! -type l | wc -l | tr -d ' ')
+        FILES=\$(find {$counted} ! -type d | wc -l | tr -d ' ')
         # The note that kept the site offline for the move does not come along.
         find {$path} -maxdepth 3 -name .maintenance -exec grep -l 'Vito migrator' {} + 2>/dev/null | xargs -r rm -f
         if [ -f \$DUMP ]; then gunzip -c \$DUMP | mysql {$database}; fi

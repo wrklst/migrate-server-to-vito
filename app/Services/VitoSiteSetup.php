@@ -667,7 +667,8 @@ class VitoSiteSetup
         $redirected = implode(' ', array_values(array_diff($site->additional_domains ?? [], $proxied['served'])));
         $ssl = "ssl_certificate {$certificates}/fullchain.pem;\n    ssl_certificate_key {$certificates}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;";
         $verification = 'location ^~ /.well-known/vito/ { allow all; auth_basic off; default_type text/plain; add_header Cache-Control "no-store" always; alias '.self::VERIFY.'/; try_files $uri =404; }';
-        $body = implode("\n", array_map(fn (string $line) => $line === '' ? '' : "    {$line}", explode("\n", $proxied['body'])));
+        // Not indented: a rule can hold a string of several lines that has to match a response exactly.
+        $body = $proxied['body'];
 
         $aliasServer = $redirected === '' ? '' : <<<NGX
 

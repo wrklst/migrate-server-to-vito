@@ -330,7 +330,8 @@ test('the vhost of a site that passes requests on is taken from forge with its r
         ->toContain("server_name old.example;\n    ssl_certificate")
         ->toContain('location / { return 301 https://$host$request_uri; }')
         ->toContain('location ~ /\\.(?!well-known).* { deny all; }')
-        ->toContain('    location / {')
+        // Taken over as it was written, also where a rule holds a string of several lines.
+        ->toContain("\nlocation / {\n    proxy_pass http://127.0.0.1:3003;")
         ->and(substr_count($vhost, 'client_max_body_size'))->toBe(1);
 });
 

@@ -329,7 +329,8 @@ class DockerApps
             $binds = collect($project['containers'])->flatMap(fn (array $container) => $container['binds'])->unique()
                 ->filter(fn (string $bind) => str_starts_with($bind, "{$oldPath}/"))->map(fn (string $bind) => substr($bind, strlen($oldPath) + 1))->values();
             $owners = $binds->map(fn (string $bind) => '[ -d '.escapeshellarg("{$from}/{$bind}").' ] && rsync -aH --numeric-ids '.escapeshellarg("{$from}/{$bind}/").' '.escapeshellarg("{$path}/{$bind}/"))->implode("\n");
-            $rewrite = self::rewriteCommands($paths, $directory, 2);
+            // Scripts and notes of the application lie in the directory of the site, around the project.
+            $rewrite = self::rewriteCommands($paths, $path, 3);
 
             $script = <<<BASH
             set -uo pipefail
@@ -385,10 +386,11 @@ class DockerApps
             return 'true';
         }
 
-        $pattern = escapeshellarg(collect($paths)->keys()->map(fn (string $old) => preg_quote(basename($old)))->implode('|'));
+        // Only files that name one of the old directories are written, and they keep their owner.
+        $pattern = escapeshellarg('(/home/[a-z0-9_-]+|\$HOME|\$\{HOME\}|~)/('.collect($paths)->keys()->map(fn (string $old) => preg_quote(basename($old)))->implode('|').')([^A-Za-z0-9._-]|$)');
 
         return 'find '.escapeshellarg($directory)." -maxdepth {$depth} -type f -size -1024k \\( -name '*.sh' -o -name '*.md' -o -name '*.yml' -o -name '*.yaml' -o -name '*.env' -o -name '.env' -o -name '*.conf' \\) -print0 2>/dev/null"
-            ." | xargs -0 -r grep -lIE {$pattern} 2>/dev/null | while read -r file; do sed -i -E {$expressions} \"\$file\"; done || true";
+            ." | xargs -0 -r grep -lIE {$pattern} 2>/dev/null | while read -r file; do owner=\$(stat -c %u:%g \"\$file\"); sed -i -E {$expressions} \"\$file\"; chown \"\$owner\" \"\$file\"; done || true";
     }
 
     private function ssh(Server $server, string $user): string

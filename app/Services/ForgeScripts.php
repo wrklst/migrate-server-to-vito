@@ -62,6 +62,55 @@ class ForgeScripts
     }
 
     /**
+     * The deploy script of a Forge site with zero-downtime deployments, for a deployment in releases on Vito: what
+     * Forge ran between creating and activating the release builds the new release, what came after runs once it
+     * is live.
+     *
+     * @return array{build: string, after: string, notes: list<string>}
+     */
+    public static function release(Site $site, string $forgeScript): array
+    {
+        $php = 'php'.VitoServices::phpVersion();
+        $notes = [];
+        $build = [];
+        $after = [];
+        $live = false;
+
+        foreach (preg_split('/\R/', trim($forgeScript)) ?: [] as $line) {
+            $trimmed = trim($line);
+
+            if ($trimmed === '$ACTIVATE_RELEASE()') {
+                $live = true;
+
+                continue;
+            }
+
+            // The release directory is where the script already is; Git is done by the release script itself.
+            if ($trimmed === '$CREATE_RELEASE()' || preg_match('/^git\s+pull\b/', $trimmed) === 1
+                || preg_match('#^cd\s+(\$FORGE_RELEASE_DIRECTORY|\$FORGE_SITE_PATH|/home/[^/\s]+/'.preg_quote($site->domain, '#').'(/current)?)/?\s*$#', $trimmed) === 1) {
+                continue;
+            }
+
+            if ($trimmed === '$RESTART_QUEUES()') {
+                $lines = ["{$php} artisan queue:restart || true", "{$php} artisan horizon:terminate || true"];
+            } else {
+                $translated = self::translate($site, $line, $live ? '"$BASE/current"' : '"$RELEASE"');
+
+                if (preg_match('/\bsudo\b/', $translated) === 1) {
+                    $notes[] = 'A line that needs sudo was left out of the deploy script: '.$trimmed;
+                    $translated = '# Not carried over, the site user has no sudo: '.trim($translated);
+                }
+
+                $lines = [$translated];
+            }
+
+            $live ? array_push($after, ...$lines) : array_push($build, ...$lines);
+        }
+
+        return ['build' => implode("\n", $build), 'after' => implode("\n", $after), 'notes' => $notes];
+    }
+
+    /**
      * The command of a Forge background process as the command of a Vito worker of the site.
      */
     public static function worker(Site $site, string $command, ?string $directory, string $path): string

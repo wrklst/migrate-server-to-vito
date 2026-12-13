@@ -83,6 +83,78 @@ class ReleaseDeployment
     }
 
     /**
+     * The same for a Forge site with zero-downtime deployments. Forge keeps what belongs to the installation beside
+     * the releases and links it into each of them, so the links of the live release that lead out of it are the
+     * shared paths.
+     *
+     * @return array{commit: string, shared: list<string>, refused: list<string>, forge_release: string}|null Null when the site has
+     *                                                                                                        no releases.
+     */
+    public function inspectForge(Server $server, Site $site): ?array
+    {
+        $path = TransferScript::sitePath(Panel::Forge, $site);
+
+        $script = <<<BASH
+        cd {$path} || exit 3
+        [ -L current ] && [ -d releases ] || { echo no-releases; exit 0; }
+        RELEASE=\$(readlink -f current)
+        echo "release=\$(basename "\$RELEASE")"
+        echo "commit=\$(git -C "\$RELEASE" rev-parse HEAD 2>/dev/null)"
+        echo '---LINKS---'
+        cd "\$RELEASE" && find . -maxdepth 3 -type l -not -path './node_modules/*' -not -path './vendor/*' | while read -r link; do
+            # Where the link itself points, not where that ends up: `artisan storage:link` links public/storage to
+            # the storage of its own release, which every release makes for itself.
+            target=\$(readlink "\$link")
+            case "\$target" in {$path}/releases/*) ;; {$path}/*) echo "\${link#./} \$([ -d "\$target" ] && echo dir || echo file)" ;; esac
+        done
+        echo '---LOCK---'
+        cat composer.lock 2>/dev/null || true
+        BASH;
+
+        $output = Process::timeout(300)->input($script)->run(app(SiteBackup::class)->sshCommand($server, $site->site_user ?: TransferScript::loginUser(Panel::Forge)).' bash -s')->throw()->output();
+
+        if (str_contains($output, 'no-releases')) {
+            return null;
+        }
+
+        if (preg_match('/^release=(\S+)$/m', $output, $release) !== 1 || preg_match('/---LINKS---\n(.*)---LOCK---\n(.*)$/s', $output, $parts) !== 1) {
+            throw new RuntimeException("The releases of {$site->domain} could not be read on {$server->name}.");
+        }
+
+        preg_match('/^commit=([a-f0-9]{40})$/m', $output, $commit);
+
+        $shared = collect(preg_split('/\R/', trim($parts[1])) ?: [])
+            ->map(fn (string $line) => explode(' ', trim($line)))
+            ->filter(fn (array $link) => count($link) === 2 && preg_match('#^[\w.@+/-]+$#', $link[0]) === 1 && ! str_contains($link[0], '..'))
+            ->map(fn (array $link) => $link[0].($link[1] === 'dir' ? '/' : ''))
+            ->sort()->values()->all();
+
+        return ['commit' => $commit[1] ?? '', 'shared' => $shared, 'refused' => self::refusedBy($parts[2], VitoServices::phpVersion()), 'forge_release' => $release[1]];
+    }
+
+    /**
+     * Shell commands that turn the copy of a Forge site (its directory with the live release and what lies beside
+     * the releases) into our layout: the live release becomes the first release, what lay beside the releases the
+     * shared directory.
+     *
+     * @param  list<string>  $shared
+     */
+    public static function adoptForgeCommands(array $shared, string $path, string $forgeRelease): string
+    {
+        $base = rtrim($path, '/').'/'.self::DIRECTORY;
+        $staged = "{$base}/forge";
+        $release = "{$base}/releases/initial";
+        $lines = ["mkdir -p {$base}/shared {$base}/releases", "rm -rf {$release}", "mv {$staged}/releases/".escapeshellarg($forgeRelease)." {$release}"];
+
+        foreach ($shared as $item) {
+            $name = rtrim($item, '/');
+            $lines[] = "if [ -e \"{$staged}/{$name}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$name}\")\" && rm -rf \"{$base}/shared/{$name}\" && mv \"{$staged}/{$name}\" \"{$base}/shared/{$name}\"; fi";
+        }
+
+        return implode("\n", [...$lines, self::linkCommands($shared, $release, $base), "rm -rf {$staged}", "ln -sfn {$release} {$base}/current"]);
+    }
+
+    /**
      * Which paths are kept across deployments, from what Git does not track on the running site.
      *
      * A file next to tracked code is shared as a file. A file in a directory that the repository only holds open
@@ -190,6 +262,9 @@ class ReleaseDeployment
                 continue;
             }
 
+            // A range written with a hyphen, 8.1 - 8.5, means from the first to the second, both included.
+            $constraint = (string) preg_replace_callback('/(\d+(?:\.\d+){0,2})\s+-\s+(\d+)(?:\.(\d+))?(?:\.(\d+))?/', fn (array $range): string => ">={$range[1]} <".(isset($range[4]) ? "={$range[2]}.{$range[3]}.{$range[4]}" : (isset($range[3]) ? "{$range[2]}.".((int) $range[3] + 1) : ((int) $range[2] + 1).'.0')), $constraint);
+
             // Alternatives are separated by ||, and every part of an alternative has to hold.
             $allowed = collect(preg_split('/\s*\|\|?\s*/', $constraint))->contains(
                 fn (string $alternative) => collect(preg_split('/\s*,\s*|\s+(?=[\^~<>=!\d])/', trim($alternative)))->filter()->every($allows)
@@ -224,8 +299,10 @@ class ReleaseDeployment
      *
      * @param  list<string>  $shared
      */
-    public static function script(string $commands, array $shared): string
+    public static function script(string $commands, array $shared, string $after = ''): string
     {
+        $after = trim(str_replace("\r", '', $after));
+        $afterwards = $after === '' ? '' : "\n\n# After the switch, in the release that is live now.\ncd \"\$BASE/current\"\n{$after}";
         $directory = self::DIRECTORY;
         $keep = self::KEEP;
         $commands = trim(str_replace("\r", '', $commands));
@@ -257,7 +334,7 @@ class ReleaseDeployment
         echo "Release \$(basename "\$RELEASE") is live."
 
         # Keep the last {$keep} releases.
-        ls -1d "\$BASE"/releases/*/ | sort | head -n -{$keep} | xargs -r rm -rf
+        ls -1d "\$BASE"/releases/*/ | sort | head -n -{$keep} | xargs -r rm -rf{$afterwards}
         BASH;
     }
 

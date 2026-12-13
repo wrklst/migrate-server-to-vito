@@ -502,43 +502,41 @@ test('sites that are not wordpress are set up like the others, and a step for ba
     $this->get(route('plan.show'))->assertOk();
 });
 
-test('every site of a server gets its backups through the plugin, with the database it was created with', function () {
+test('every site of a server is backed up through the plugin, files and database in one archive, with the database it was created with', function () {
     $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
     offlineStep(StepType::CreateSite, $this->shop)->fill(['status' => StepStatus::Done, 'meta' => ['remote_id' => 9, 'database' => 'shop_db']])->save();
     Process::fake(['*' => Process::result('installed')]);
     Http::fake([
         'vito.test/api/projects/3/storage-providers*' => Http::response(['data' => [['id' => 4, 'provider' => 's3', 'profile' => 'offsite']]]),
-        'vito.test/api/projects/3/servers/40/backup-policies/sites/*' => fn ($request) => Http::response(['backups' => [
-            ['id' => 1, 'type' => 'file', 'created' => true, 'interval' => '37 1 * * *', 'keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'],
-            ['id' => 2, 'type' => 'database', 'created' => true, 'interval' => '7 1 * * *', 'keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'],
-        ], 'notes' => str_ends_with($request->url(), '/10') ? ['No database named blog is known to Vito on this server, so only the files are backed up.'] : []]),
-        'vito.test/api/projects/3/servers/40/backup-policies' => Http::response(['data' => []]),
+        'vito.test/api/projects/3/servers/40/site-backups/sites/*' => Http::response(['plan' => ['keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'], 'run' => ['status' => 'pending']]),
+        // blog.example is backed up already.
+        'vito.test/api/projects/3/servers/40/site-backups' => Http::response(['data' => [['site' => 9, 'domain' => 'shop.example', 'plan' => null], ['site' => 10, 'domain' => 'blog.example', 'plan' => ['enabled' => true]]]]),
         'vito.test/api/projects/3/servers/40/sites*' => Http::response(['data' => [['id' => 9, 'domain' => 'shop.example'], ['id' => 10, 'domain' => 'blog.example']]]),
     ]);
 
     $this->post(route('steps.run', $step = offlineStep(StepType::SetupBackups)));
 
     expect($step->refresh())->status->toBe(StepStatus::Done)
-        ->output->toContain('shop.example: file backup #1 created and started (37 1 * * *), database backup #2 created and started')
-        ->toContain('Keeps 7 daily, 4 weekly, 12 monthly, one of every year.')->toContain('! No database named blog')->toContain('Storage provider: #4 offsite');
+        ->output->toContain('shop.example: is backed up every night from now on, the first backup is in line. Files and the database shop_db in one archive.')
+        ->toContain('blog.example: was backed up already. Files and the database the plugin finds in one archive.')
+        ->toContain('Keeps 7 daily, 4 weekly, 12 monthly, one of every year.')->toContain('Storage provider: #4 offsite');
 
-    // The upload tool is on the server before the first backup starts, so backups that start together do not
-    // install it over each other.
+    // The upload tool is on the server before the first backup starts.
     expect($step->output)->toContain('The AWS CLI was installed on the server');
     Process::assertRan(fn ($process) => is_array($process->command) && in_array('vito@203.0.113.9', $process->command) && str_contains((string) $process->input, 'awscli-exe-linux'));
 
-    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/9') && $request['storage'] === 4 && $request['database'] === 'shop_db' && $request['daily'] === 7 && $request['weekly'] === 4 && $request['monthly'] === 12 && ! isset($request['yearly']));
-    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/backup-policies/sites/10') && ! isset($request['database']));
+    Http::assertSent(fn ($request) => $request->method() === 'PUT' && str_ends_with($request->url(), '/site-backups/sites/9') && $request['storage'] === 4 && $request['databases'] === ['shop_db'] && $request['run'] === true && $request['daily'] === 7 && $request['weekly'] === 4 && $request['monthly'] === 12 && ! isset($request['yearly']));
+    Http::assertSent(fn ($request) => str_ends_with($request->url(), '/site-backups/sites/10') && ! isset($request['databases']) && ! isset($request['run']));
 });
 
 test('without the plugin in vito, or with several storage providers to choose from, no backup is set up blindly', function () {
     $this->server->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
-    Http::fake(['vito.test/api/projects/3/servers/40/backup-policies' => Http::response(['message' => 'The route could not be found.'], 404), 'vito.test/*' => Http::response(['data' => []])]);
+    Http::fake(['vito.test/api/projects/3/servers/40/site-backups' => Http::response(['message' => 'The route could not be found.'], 404), 'vito.test/*' => Http::response(['data' => []])]);
 
     $this->post(route('steps.run', $step = offlineStep(StepType::SetupBackups)));
 
-    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('The plugin "Backup Policies" is not installed in Vito');
-    Http::assertNotSent(fn ($request) => $request->method() === 'POST');
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('The plugin "Backup Policies" is not installed in Vito or older than 0.2.0');
+    Http::assertNotSent(fn ($request) => in_array($request->method(), ['POST', 'PUT'], true));
 });
 
 test('the database of an application is found in its configuration and settles what spinupwp does not tell', function () {

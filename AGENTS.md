@@ -64,7 +64,7 @@ instead of asking them to click. Every command answers in JSON.
 | `php artisan migrator:plan:create <server>... --project= [--strategy=in_place\|rotate\|offline] [--parking=] [--replace]` | Create the plan. Changes nothing remotely. |
 | `php artisan migrator:plan [--next] [--round=]` | The plan with step IDs; `--next` lists what can be worked on now. |
 | `php artisan migrator:step <id> [--run] [--done] [--reopen] [--confirm=] [--services=]` | Show a step with its commands, run it, or mark it done. |
-| `php artisan migrator:backups <server> [--apply]` | Backups of the sites of a Vito server; `--apply` gives every site daily backups of files and database. Needs the plugin Backup Policies in Vito. |
+| `php artisan migrator:backups <server> [--apply] [--retry-failed] [--native]` | Backups of the sites of a Vito server; `--apply` has every site backed up nightly (files and databases in one archive, taken by the plugin Backup Policies from 0.2.0 on, not by Vito's own backups); `--retry-failed` takes failed ones again. |
 | `php artisan migrator:plan:discard` | Discard the plan and its progress. |
 
 Rules that are not optional:

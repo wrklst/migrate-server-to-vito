@@ -138,6 +138,42 @@ class VitoClient extends ApiClient
     }
 
     /**
+     * The sites of a server with the backups the plugin "Backup Policies" takes of them itself: one archive per
+     * site and night with its files and its databases. Null when the plugin is missing or older than 0.2.0.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    public function siteBackups(Server $server): ?array
+    {
+        try {
+            return $this->forServer($server)->get('site-backups')->throw()->json('data', []);
+        } catch (RequestException $exception) {
+            return $exception->response->status() === 404 ? null : throw $exception;
+        }
+    }
+
+    /**
+     * Have a site backed up by the plugin, or change how.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    public function planSiteBackup(Server $server, int $siteId, array $payload): array
+    {
+        return $this->forServer($server)->put("site-backups/sites/{$siteId}", $payload)->throw()->json();
+    }
+
+    /**
+     * Take a backup of the site now.
+     *
+     * @return array<string, mixed>
+     */
+    public function runSiteBackup(Server $server, int $siteId): array
+    {
+        return $this->forServer($server)->post("site-backups/sites/{$siteId}/run")->throw()->json();
+    }
+
+    /**
      * Give a site a daily backup of its files and of its database, kept by the policy of the plugin.
      *
      * @param  array<string, mixed>  $payload

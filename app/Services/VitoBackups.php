@@ -12,13 +12,13 @@ use App\Models\Server;
 use App\Models\Site;
 use App\Services\Clients\VitoClient;
 use Illuminate\Support\Facades\Process;
-use RuntimeException;
 
 /**
- * Sets up the backups of every site of a Vito server: its files and its database, taken daily and kept as daily,
- * weekly, monthly and yearly backups.
+ * Sets up the backups of every site of a Vito server: its files and its databases in one archive, taken every night
+ * and kept as daily, weekly, monthly and yearly backups.
  *
- * Vito's API has no endpoints for backups. They come with the plugin "Backup Policies"
+ * Vito's API has no endpoints for backups, and its own backups fail on sites that change while they are packed. The
+ * backups are taken by the plugin "Backup Policies"
  * (https://github.com/wrklst/vito-backup-policies), which has to be installed and enabled in Vito.
  */
 class VitoBackups
@@ -36,36 +36,39 @@ class VitoBackups
         }
 
         $client = VitoClient::make();
+        $known = $client->siteBackups($server);
 
-        if ($client->backups($server) === null) {
-            throw new StepBlocked('The plugin "Backup Policies" is not installed in Vito, and Vito itself has no API for backups. Install and enable it under Admin → Plugins (https://github.com/wrklst/vito-backup-policies), then run this again.');
+        if ($known === null) {
+            throw new StepBlocked('The plugin "Backup Policies" is not installed in Vito or older than 0.2.0, and Vito itself has no API for backups. Install or update it under Admin → Plugins (https://github.com/wrklst/vito-backup-policies), then run this again.');
         }
 
         $storage = $this->storage($client, $server);
         $lines = array_filter([$this->installStorageTool($server, $storage)]);
+        $known = collect($known)->keyBy('site');
 
-        foreach ($client->sites($server) as $index => $remote) {
-            // The first backup to a storage installs the tool for it on the server. Backups that start beside it
-            // try the same at the same moment and can fail, so the first one is given time to finish.
-            if ($index === 1) {
-                $this->waitForFirstBackups($client, $server);
-            }
-
+        foreach ($client->sites($server) as $remote) {
             $site = Site::query()->where('domain', strtolower((string) $remote['domain']))->first();
 
-            // The database of a site that was created from here is known; otherwise the plugin looks for one that
-            // carries the name of the site user.
+            // The database of a site that was created from here is known. For the others the plugin reads
+            // wp-config.php or takes the database named like the site user.
             $database = $site === null ? null : MigrationStep::query()->where('type', StepType::CreateSite)->where('site_id', $site->id)
                 ->where('target_server_id', $server->id)->latest('id')->first()?->metaValue('database');
 
-            $result = $client->backUpSite($server, (int) $remote['id'], array_filter(['storage' => $storage['id'], 'database' => $database, ...self::POLICY]));
+            $had = $known->get($remote['id'])['plan'] ?? null;
 
-            $lines[] = "{$remote['domain']}: ".collect($result['backups'])->map(fn (array $backup) => "{$backup['type']} backup #{$backup['id']} ".($backup['created'] ? 'created and started' : 'was there already')." ({$backup['interval']})")->implode(', ')
-                .'. Keeps '.($result['backups'][0]['keeps'] ?? '?').'.'
-                .collect($result['notes'] ?? [])->map(fn (string $note) => " ! {$note}")->implode('');
+            // The first backup of a site starts at once; the plugin takes them one after the other.
+            $result = $client->planSiteBackup($server, (int) $remote['id'], array_filter([
+                'storage' => $storage['id'],
+                'databases' => $database === null ? null : [$database],
+                'run' => $had === null ? true : null,
+                ...self::POLICY,
+            ], fn (mixed $value) => $value !== null));
+
+            $lines[] = "{$remote['domain']}: ".($had === null ? 'is backed up every night from now on, the first backup is in line' : 'was backed up already')
+                .'. Files and '.($database === null ? 'the database the plugin finds' : "the database {$database}").' in one archive. Keeps '.($result['plan']['keeps'] ?? '?').'.';
         }
 
-        return [...$lines, "Storage provider: #{$storage['id']} ".($storage['profile'] ?? $storage['provider'] ?? '').'.'];
+        return [...$lines, "Storage provider: #{$storage['id']} ".($storage['profile'] ?? $storage['provider'] ?? '').'. The sites of a server are backed up one after the other, every night from 01:00 (Vito\'s timezone).'];
     }
 
     /**
@@ -77,12 +80,12 @@ class VitoBackups
     {
         $client = VitoClient::make();
 
-        return collect($client->backups($server) ?? [])
-            ->filter(fn (array $backup) => ($backup['last_file']['status'] ?? null) === 'failed')
-            ->map(function (array $backup) use ($client, $server): string {
-                $client->runBackup($server, (int) $backup['id']);
+        return collect($client->siteBackups($server) ?? [])
+            ->filter(fn (array $site) => ($site['last']['status'] ?? null) === 'failed')
+            ->map(function (array $site) use ($client, $server): string {
+                $client->runSiteBackup($server, (int) $site['site']);
 
-                return "Backup #{$backup['id']} of ".($backup['path'] ?? $backup['database']).' was started again. It had failed'.(filled($backup['last_file']['message'] ?? null) ? ': '.$backup['last_file']['message'] : ' without a reason being recorded').'.';
+                return "The backup of {$site['domain']} was started again. It had failed".(filled($site['last']['message'] ?? null) ? ': '.$site['last']['message'] : ' without a reason being recorded').'.';
             })->values()->all();
     }
 
@@ -121,13 +124,6 @@ class VitoBackups
             str_contains($output, 'present') => null,
             default => '! The AWS CLI could not be installed on the server beforehand. Backups that start together may fail on a new server; take them again with --retry-failed.',
         };
-    }
-
-    private function waitForFirstBackups(VitoClient $client, Server $server): void
-    {
-        rescue(fn () => retry(30, fn () => collect($client->backups($server) ?? [])->contains(fn (array $backup) => ($backup['last_file']['status'] ?? null) === 'creating')
-            ? throw new RuntimeException('The first backups are still being taken.')
-            : true, 5000), report: false);
     }
 
     /**

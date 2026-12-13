@@ -21,7 +21,7 @@ states:
 | Nginx hardening rules | XML-RPC and PHP in the uploads directory blocked where they were |
 | Password protection | With the password file from the configuration backup. Without it the site is not set up |
 | Git deployment | The site is created in Vito from the repository, with the deploy script. Push-to-deploy has to be switched on in Vito |
-| Scheduled backups | Every site gets daily backups of files and database in Vito with the last step of the plan; the old schedule and bucket are not taken over |
+| Scheduled backups | Every site is backed up every night (files and databases in one archive) with the last step of the plan; the old schedule and bucket are not taken over |
 | Redirects of additional domains elsewhere, disabled sites | Not carried over |
 
 ## From Forge

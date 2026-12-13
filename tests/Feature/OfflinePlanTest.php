@@ -12,12 +12,14 @@ use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
+use App\Services\ForgeScripts;
 use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
 use App\Services\SetupAudit;
 use App\Services\SiteBackup;
 use App\Services\TransferScript;
 use App\Services\VitoBackups;
+use App\Services\VolumeTransfer;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -1189,4 +1191,69 @@ test('vito\'s own backups are removed only for sites the plugin has backed up', 
 
     Http::assertSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/backups/1'));
     Http::assertNotSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), '/backups/3'));
+});
+
+test('a forge server is rebuilt with a volume: the same steps, and only with a volume', function () {
+    $forge = Server::factory()->create(['name' => 'forge-one', 'ip_address' => '203.0.113.30', 'panel' => Panel::Forge, 'forge_id' => 31, 'hetzner_id' => 601, 'hetzner_project' => 'p1']);
+    $app = Site::factory()->on($forge)->create(['domain' => 'app.example', 'site_user' => 'forge', 'is_wordpress' => false, 'public_folder' => '/public']);
+
+    expect(fn () => (new PlanBuilder)->build(PlanStrategy::Offline, collect([$forge]), vitoProject: ['id' => 3, 'name' => 'Clients']))->toThrow(InvalidArgumentException::class, 'use the strategy with a volume');
+
+    (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$forge]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+
+    $steps = MigrationStep::query()->orderBy('position')->get();
+
+    expect($steps->map(fn (MigrationStep $step) => $step->type->value)->all())->toBe([
+        'capture_setup',
+        'create_volume', 'take_offline', 'dump_databases', 'copy_to_volume', 'snapshot', 'remove_from_panel', 'rebuild_server', 'authorize_key', 'add_to_vito', 'wait_vito_ready', 'mount_volume',
+        'create_site', 'restore_site', 'configure_site', 'verify_site', 'enable_ssl',
+        'remove_volume',
+        'setup_backups',
+    ])->and($steps->first()->source_panel)->toBe(Panel::Forge)
+        // Every site gets a user of its own on Vito, not the one user Forge ran them all as.
+        ->and($app->systemUser())->toBe('appexample');
+});
+
+test('the rescue system copies a forge site with its live release only, and what else the forge user had', function () {
+    $forge = Server::factory()->create(['name' => 'forge-one', 'ip_address' => '203.0.113.30', 'panel' => Panel::Forge]);
+    $sites = collect([Site::factory()->on($forge)->create(['domain' => 'app.example', 'site_user' => 'forge'])]);
+
+    $script = app(VolumeTransfer::class)->forgeCopyScript($sites, 77, 'forge');
+
+    $file = tempnam(sys_get_temp_dir(), 'forge-copy');
+    file_put_contents($file, $script);
+    exec('bash -n '.escapeshellarg($file).' 2>&1', $output, $code);
+    unlink($file);
+
+    expect($code)->toBe(0, implode("\n", $output))
+        ->and($script)->toContain('HOME_DIR=/mnt/old/home/forge')
+        ->toContain('--include="/releases/$LIVE/***" --exclude=\'/releases/*\' --exclude=/current')
+        ->toContain('"$HOME_DIR/.vito-migrator/$domain.sql.gz"')
+        ->toContain('--exclude=/app.example --exclude=/.vito-migrator')
+        ->toContain('include[[:space:]]+forge-conf/[0-9]+/site.conf');
+});
+
+test('a forge deploy script with releases builds the release before it goes live and restarts the queues after', function () {
+    $site = Site::factory()->on($this->server)->create(['domain' => 'app.example', 'site_user' => 'forge']);
+    $forge = "\$CREATE_RELEASE()\ncd \$FORGE_RELEASE_DIRECTORY\n\$FORGE_COMPOSER install --no-dev\nnpm ci || npm install\n\$FORGE_PHP artisan migrate --force\n\$ACTIVATE_RELEASE()\n\$RESTART_QUEUES()\nsudo -S service \$FORGE_PHP_FPM reload";
+
+    $parts = ForgeScripts::release($site, $forge);
+
+    expect($parts['build'])->toBe("composer install --no-dev\nnpm ci || npm install\nphp8.5 artisan migrate --force")
+        ->and($parts['after'])->toContain('php8.5 artisan queue:restart || true')->toContain('php8.5 artisan horizon:terminate || true')->toContain('# Not carried over, the site user has no sudo')
+        ->and($parts['notes'])->toHaveCount(1);
+
+    $script = ReleaseDeployment::script($parts['build'], ['.env', 'storage/'], $parts['after']);
+
+    expect(strpos($script, 'artisan migrate --force'))->toBeLessThan(strpos($script, 'mv -Tf "$BASE/current.new"'))
+        ->and(strpos($script, 'artisan queue:restart'))->toBeGreaterThan(strpos($script, 'mv -Tf "$BASE/current.new"'))
+        ->and($script)->toContain('ln -sfn "$BASE/shared/storage" "$RELEASE/storage"')->toContain('cd "$BASE/current"');
+
+    // What arrives from the volume is sorted into the same layout.
+    $adopt = ReleaseDeployment::adoptForgeCommands(['.env', 'storage/'], '/home/appexample/app.example', '85523342');
+
+    expect($adopt)->toContain("mv /home/appexample/app.example/.deploy/forge/releases/'85523342' /home/appexample/app.example/.deploy/releases/initial")
+        ->toContain('mv "/home/appexample/app.example/.deploy/forge/.env" "/home/appexample/app.example/.deploy/shared/.env"')
+        ->toContain('ln -sfn "/home/appexample/app.example/.deploy/shared/storage" "/home/appexample/app.example/.deploy/releases/initial/storage"')
+        ->toContain('ln -sfn /home/appexample/app.example/.deploy/releases/initial /home/appexample/app.example/.deploy/current');
 });

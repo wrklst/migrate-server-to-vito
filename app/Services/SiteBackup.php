@@ -206,7 +206,18 @@ class SiteBackup
             $target = "{$base}/forge";
             $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease);
             $php = '/usr/bin/php'.VitoServices::phpVersion();
+            $volumeHome = $volume !== null ? "{$volume['mount']}/home" : '';
             $refresh = <<<BASH
+            # What the one user of the old server had for all sites, each site user gets for itself: the key that
+            # private repositories and packages are fetched with, and the settings of Git, Composer and npm.
+            V={$volumeHome}
+            H=\$(eval echo ~{$user})
+            if [ -n "\$V" ] && [ -d "\$V" ]; then
+                install -d -m 700 -o {$user} -g {$user} \$H/.ssh
+                for f in id_rsa id_rsa.pub id_ed25519 id_ed25519.pub known_hosts; do [ -f "\$V/.ssh/\$f" ] && [ ! -e "\$H/.ssh/\$f" ] && install -o {$user} -g {$user} -m 600 "\$V/.ssh/\$f" "\$H/.ssh/\$f"; done
+                for f in .gitconfig .npmrc; do [ -f "\$V/\$f" ] && [ ! -e "\$H/\$f" ] && install -o {$user} -g {$user} -m 600 "\$V/\$f" "\$H/\$f"; done
+                for f in .config/composer/auth.json .composer/auth.json; do [ -f "\$V/\$f" ] && [ ! -e "\$H/.config/composer/auth.json" ] && install -d -o {$user} -g {$user} \$H/.config \$H/.config/composer && install -o {$user} -g {$user} -m 600 "\$V/\$f" \$H/.config/composer/auth.json; done
+            fi
             R={$base}/releases/initial
             rm -f \$R/bootstrap/cache/*.php {$base}/shared/storage/framework/down {$base}/shared/storage/framework/maintenance.php
             if [ -f \$R/artisan ]; then

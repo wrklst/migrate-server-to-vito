@@ -845,6 +845,11 @@ class StepRunner
 
         $this->guardSetup($step, recorded: true);
 
+        // Forge's API does not tell whether Redis runs on the server; Vito can only install it with the server.
+        if (! $server->has_redis && str_contains(Process::timeout(30)->run(app(SiteBackup::class)->sshCommand($server, $user)." 'redis-cli ping 2>/dev/null || true'")->output(), 'PONG')) {
+            $server->forceFill(['has_redis' => true])->save();
+        }
+
         $database = app(DatabaseDiscovery::class)->fromEnv($site, $server);
         $site->fill(['database_name' => $database['name'] ?? $site->database_name])->save();
         $step->mergeMeta(['database' => $database]);
@@ -1228,7 +1233,10 @@ class StepRunner
 
         app(VolumeTransfer::class)->mount($server, $volumeId);
 
-        return 'The volume is mounted on the rebuilt server at '.VolumeTransfer::MOUNT.', read-only and for root only.';
+        // Forge servers carry settings of the web server that belong to no site.
+        $extras = $step->source_panel === Panel::Forge ? rescue(fn () => app(VolumeTransfer::class)->restoreWebServerExtras($server), [], report: false) : [];
+
+        return implode("\n", ['The volume is mounted on the rebuilt server at '.VolumeTransfer::MOUNT.', read-only and for root only.', ...$extras]);
     }
 
     /**

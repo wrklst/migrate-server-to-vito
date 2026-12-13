@@ -388,6 +388,35 @@ class VolumeTransfer
         BASH)->run($this->ssh($server, TransferScript::loginUser(Panel::Vito))." 'sudo bash -s'")->throw();
     }
 
+    /**
+     * Put back what the old server had in the web server's conf.d and the new one lacks: the addresses of a proxy
+     * in front of the sites whose visitors' addresses are to be seen, limits for requests, sizes of uploads. A file
+     * the new web server does not accept is taken out again.
+     *
+     * @return list<string> What was carried over and what was not.
+     */
+    public function restoreWebServerExtras(Server $server): array
+    {
+        $mount = self::MOUNT;
+
+        $output = Process::timeout(120)->input(<<<BASH
+        for file in {$mount}/etc/nginx/conf.d/*.conf; do
+            [ -f "\$file" ] || continue
+            name=\$(basename "\$file")
+            [ -e "/etc/nginx/conf.d/\$name" ] && { echo "present \$name"; continue; }
+            cp "\$file" "/etc/nginx/conf.d/\$name"
+            if nginx -t > /dev/null 2>&1; then echo "added \$name"; else rm -f "/etc/nginx/conf.d/\$name"; echo "refused \$name"; fi
+        done
+        nginx -t > /dev/null 2>&1 && systemctl reload nginx
+        BASH)->run($this->ssh($server, TransferScript::loginUser(Panel::Vito))." 'sudo bash -s'")->output();
+
+        preg_match_all('/^(added|refused) (\S+)$/m', $output, $found, PREG_SET_ORDER);
+
+        return array_map(fn (array $line) => $line[1] === 'added'
+            ? "Web server: {$line[2]} of the old server is in place again."
+            : "! Web server: {$line[2]} of the old server was not taken over, the new web server does not accept it next to its own configuration.", $found);
+    }
+
     public function unmount(Server $server): void
     {
         $mount = self::MOUNT;

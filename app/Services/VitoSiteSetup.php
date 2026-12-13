@@ -269,7 +269,29 @@ class VitoSiteSetup
             sed -i "0,/^define( *'WP_CACHE'/s||define( 'SPINUPWP_CACHE_PATH', '/home/{$user}/cache' );\\n&|" {$root}/wp-config.php
         fi
         [ -d {$root}/wp-content ] && install -d -o {$user} -g {$user} {$root}/wp-content/mu-plugins && install -o {$user} -g {$user} -m 644 /home/{$user}/vito-mu/vito-page-cache-purge.php {$root}/wp-content/mu-plugins/
+        {$this->rewritePaths($user, $root, $oldPath, $path)}
         true
+        BASH;
+    }
+
+    /**
+     * Plugins store absolute paths in the database (template folders, upload paths, directory sizes). On the new
+     * server those still name the directory of the old one, which no longer exists. Does nothing before the
+     * database is there, and nothing a second time.
+     */
+    private function rewritePaths(string $user, string $root, string $oldPath, string $path): string
+    {
+        if ($oldPath === $path) {
+            return '';
+        }
+
+        return <<<BASH
+        if [ -f {$root}/wp-config.php ] && (cd / && sudo -u {$user} -H wp --path={$root} db prefix >/dev/null 2>&1); then
+            (cd / && sudo -u {$user} -H wp --path={$root} search-replace '{$oldPath}' '{$path}' --all-tables-with-prefix --precise --report-changed-only --format=count 2>&1 | grep -v Deprecated | sed 's/^/paths in the database: /') || true
+            # A cache of directory sizes keyed by the old paths; WordPress builds it again.
+            (cd / && sudo -u {$user} -H wp --path={$root} transient delete dirsize_cache >/dev/null 2>&1) || true
+            (cd / && sudo -u {$user} -H wp --path={$root} cache flush >/dev/null 2>&1) || true
+        fi
         BASH;
     }
 

@@ -194,6 +194,10 @@ test('a wordpress site from spinupwp gets its page cache, rules, php settings an
 
     expect($steps['configure_site']->refresh())->status->toBe(StepStatus::Done)->output->toContain('Page cache: 4h')->toContain('XML-RPC blocked')->toContain('pm=static with 20 processes');
 
+    // Paths the database still holds of the old server are rewritten to the new directory.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "search-replace '/sites/a.example/files' '/home/asite/a.example' --all-tables-with-prefix")
+        && str_contains((string) $process->input, 'transient delete dirsize_cache'));
+
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/sites/9/vhost-generation') && $request['vhost_generation_enabled'] === false);
     $ran = fn (string ...$needles) => Process::assertRan(fn ($process) => collect($needles)->every(fn ($needle) => str_contains((string) $process->input, $needle)));
     $ran('"~*(/cart/|/checkout/)" 1;', '(?:fbclid|utm_[a-z]+)', 'memory_limit = 512M', 'pm.max_children = 20', 'php8.5-imagick');

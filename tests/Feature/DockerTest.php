@@ -1,20 +1,28 @@
 <?php
 
 use App\Enums\Panel;
+use App\Enums\PlanStrategy;
+use App\Enums\Provider;
 use App\Enums\SetupSupport;
+use App\Enums\StepStatus;
+use App\Enums\StepType;
 use App\Exceptions\StepBlocked;
+use App\Models\Connection;
+use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
 use App\Services\DockerApps;
 use App\Services\InboundMail;
+use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
 use App\Services\ServerProbe;
 use App\Services\SetupAudit;
 use App\Services\VitoSiteSetup;
 use App\Services\VolumeTransfer;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
 
@@ -367,4 +375,165 @@ test('an env file of a forge site that names a file by its full path names where
     $commands = ReleaseDeployment::adoptForgeCommands(['.env', 'storage/'], '/home/appexample/app.example', '20261201', '/home/forge/app.example');
 
     expect($commands)->toContain("sed -i -E -e 's#/home/forge/app\\.example/(current|releases/[0-9A-Za-z_.-]+)\\b#/home/appexample/app.example/.deploy/current#g' -e 's#/home/forge/app\\.example/#/home/appexample/app.example/.deploy/shared/#g' /home/appexample/app.example/.deploy/shared/.env");
+});
+
+/**
+ * A Forge server with one site in Docker and a mail server, with a plan, its site recorded and its images saved.
+ *
+ * @return array{0: Server, 1: Site}
+ */
+function dockerPlan(): array
+{
+    Connection::for(Provider::Hetzner)->fill(['credentials' => ['accounts' => [['id' => 'p1', 'name' => 'One', 'token' => 'h1']]]])->save();
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v']])->save();
+    Storage::fake('local');
+
+    $forge = Server::factory()->create(['name' => 'forge-one', 'ip_address' => '203.0.113.30', 'panel' => Panel::Forge, 'forge_id' => 31, 'hetzner_id' => 601, 'hetzner_project' => 'p1']);
+    $desk = Site::factory()->on($forge)->create(['domain' => 'desk.example', 'site_user' => 'forge', 'forge_id' => 77, 'is_wordpress' => false, 'database_name' => null]);
+    $host = ServerProbe::parse(probeOutput());
+    (new SetupAudit)->forgeSite($desk, [], ['processes' => [], 'redirects' => [], 'security' => [], 'jobs' => [], 'host' => $host]);
+    (new SetupAudit)->forgeServer($forge, [], ['processes' => [], 'jobs' => [], 'host' => $host]);
+
+    (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$forge]), vitoProject: ['id' => 3, 'name' => 'Clients']);
+
+    MigrationStep::query()->firstWhere('type', StepType::CaptureSetup)->fill(['status' => StepStatus::Done, 'completed_at' => now(), 'meta' => [
+        'measured' => ['files' => 3, 'bytes' => 1000, 'tables' => 0],
+        'docker' => ['projects' => DockerApps::projects($desk), 'images' => [
+            ['reference' => 'desk-custom:v2', 'id' => 'sha256:aaa', 'file' => 'aaa.tar.gz', 'bytes' => 2_500_000_000],
+            ['reference' => 'pgvector/pgvector:pg16', 'id' => 'sha256:bbb', 'file' => 'bbb.tar.gz', 'bytes' => 150_000_000],
+        ]],
+    ]])->save();
+
+    return [$forge, $desk];
+}
+
+function dockerStep(StepType $type): MigrationStep
+{
+    return MigrationStep::query()->where('type', $type)->orderBy('position')->firstOrFail();
+}
+
+/**
+ * What the server tells when it is asked now.
+ */
+function serverTells(?string $output): void
+{
+    app()->bind(ServerProbe::class, fn () => new class($output) extends ServerProbe
+    {
+        public function __construct(private ?string $output) {}
+
+        public function read(Server $server): ?array
+        {
+            return $this->output === null ? null : self::parse($this->output);
+        }
+    });
+}
+
+test('nothing is stopped when the containers no longer run from the images that were saved', function () {
+    [$forge] = dockerPlan();
+    dockerStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+    Process::fake(fn () => Process::result('stopped'));
+    $step = dockerStep(StepType::TakeOffline);
+
+    // The application was updated since: its container runs from another image.
+    serverTells(probeOutput(['Image' => 'sha256:ccc', 'Config' => ['Image' => 'desk-custom:v3']]));
+    $this->post(route('steps.run', $step), ['confirmation' => 'forge-one']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('not the ones that were recorded')->toContain('Nothing was stopped');
+    Process::assertNothingRan();
+
+    // A server that does not answer is not taken offline blindly either.
+    serverTells(null);
+    $this->post(route('steps.run', $step), ['confirmation' => 'forge-one']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Pending)->output->toContain('did not tell which containers run');
+    Process::assertNothingRan();
+
+    serverTells(probeOutput());
+    $this->post(route('steps.run', $step), ['confirmation' => 'forge-one']);
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('None of them starts by itself again');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "docker stop -t 60 'desk-web-1'"));
+});
+
+test('the copy of a server with docker and mail is only accepted with every volume and image, and the server stays in the rescue system', function () {
+    [$forge] = dockerPlan();
+    MigrationStep::query()->whereIn('type', [StepType::TakeOffline])->get()->each(fn (MigrationStep $step) => $step->fill(['status' => StepStatus::Done, 'completed_at' => now()])->save());
+    dockerStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+    dockerStep(StepType::DumpDatabases)->fill(['status' => StepStatus::Done, 'meta' => ['dumps' => ['desk.example' => null]]])->save();
+    dockerStep(StepType::CopyToVolume)->fill(['meta' => ['copy' => 'copying']])->save();
+
+    Http::fake(['api.hetzner.cloud/*' => Http::response(['server' => ['id' => 601], 'action' => ['id' => 1]])]);
+
+    $log = "SITE desk.example files=3 source=3 dump=0\nVOLUME desk_pgdata files=1200 source=1277\nVOLUME desk_storage files=40 source=40\nIMAGE aaa.tar.gz bytes=2500000000\nIMAGE bbb.tar.gz bytes=150000000\nMAIL waiting=2\nCOPIED\n";
+    Process::fake(function ($process) use (&$log) {
+        $command = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+        if (preg_match("/> '([^']+\\.part)'/", $command, $found) === 1) {
+            File::put($found[1], str_repeat('archive', 40));
+        }
+
+        return match (true) {
+            str_contains($command, 'vito-copy.state') => Process::result("done\n---LOG---\n{$log}"),
+            str_contains($command, 'tar -tzf') || (is_array($process->command) && $process->command[0] === 'tar') => Process::result("./etc/nginx/nginx.conf\n"),
+            default => Process::result(''),
+        };
+    });
+
+    $step = dockerStep(StepType::CopyToVolume);
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('holds 1200 files of the Docker volume desk_pgdata, the disk of the server 1277');
+
+    $log = str_replace('files=1200 source=1277', 'files=1277 source=1277', str_replace('bbb.tar.gz bytes=150000000', 'bbb.tar.gz bytes=9', $log));
+    $step->fill(['status' => StepStatus::Waiting, 'meta' => [...$step->meta, 'copy' => 'copying']])->save();
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('pgvector/pgvector:pg16 did not arrive on the volume as it was saved');
+
+    $log = str_replace('bbb.tar.gz bytes=9', 'bbb.tar.gz bytes=150000000', $log);
+    $step->fill(['status' => StepStatus::Waiting, 'meta' => [...$step->meta, 'copy' => 'copying']])->save();
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('Docker: 2 volumes (1,317 files) and 2 images')->toContain('Mail: the configuration of Postfix and 2 waiting messages')->toContain('stays in the rescue system until it is rebuilt')
+        // What the rebuilt server is restored from is kept with the step, whatever the inventory says later.
+        ->and($step->metaValue('docker')['volumes'])->toHaveCount(2)
+        ->and($step->metaValue('mail')['domains'])->toBe(['desk.example']);
+
+    // Its own system would accept mail again and lose it with the rebuild.
+    Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/actions/reboot'));
+});
+
+test('on the rebuilt server docker and the mail server come back before the sites, and port 25 is opened through vito', function () {
+    [$forge] = dockerPlan();
+    $host = ServerProbe::parse(probeOutput());
+    dockerStep(StepType::CreateVolume)->fill(['status' => StepStatus::Done, 'meta' => ['volume_id' => 77]])->save();
+    dockerStep(StepType::CopyToVolume)->fill(['status' => StepStatus::Done, 'meta' => ['copy' => 'done', 'copied' => ['desk.example' => ['files' => 3, 'source' => 3, 'dump' => 0]], 'docker' => $host['docker'], 'mail' => $host['mail']]])->save();
+    MigrationStep::query()->whereIn('type', [StepType::TakeOffline, StepType::DumpDatabases, StepType::Snapshot, StepType::RemoveFromPanel, StepType::RebuildServer, StepType::AuthorizeKey, StepType::AddToVito, StepType::WaitVitoReady])
+        ->get()->each(fn (MigrationStep $step) => $step->fill(['status' => StepStatus::Done, 'completed_at' => now()])->save());
+    // The inventory has forgotten what ran on the old server by now.
+    SetupItem::query()->delete();
+    $forge->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_project_id' => 3]);
+
+    Http::fake([
+        'api.hetzner.cloud/v1/volumes/77*' => Http::response(['volume' => ['id' => 77, 'server' => 601]]),
+        'vito.test/*' => Http::response(['id' => 1]),
+    ]);
+    Process::fake(fn ($process) => match (true) {
+        str_contains((string) $process->input, 'docker volume create') => Process::result("DOCKER 29.2.0 compose 5.9.0\nVOLUME desk_pgdata files=1277 kept=0\nVOLUME desk_storage files=40 kept=0\nIMAGE aaa.tar.gz\nIMAGE bbb.tar.gz"),
+        str_contains((string) $process->input, 'postfix check') => Process::result("LISTENING\nWAITING 2\nHOSTNAME mx.desk.example"),
+        str_contains((string) $process->input, 'from-old-server') => Process::result('copied 2'),
+        default => Process::result(''),
+    });
+
+    $this->post(route('steps.run', $step = dockerStep(StepType::MountVolume)));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)
+        ->output->toContain('2 Docker volumes are in place again')->toContain('2 images were loaded from the volume')
+        ->toContain('Postfix accepts mail for desk.example again')->toContain('port 25 is open in the firewall, as a rule in Vito')
+        ->toContain('/home/vito/from-old-server');
+
+    Http::assertSent(fn ($request) => $request->url() === 'https://vito.test/api/projects/3/servers/40/firewall-rules' && $request['port'] === '25' && $request['type'] === 'allow' && $request['protocol'] === 'tcp');
+    // The directories of the sites are named where they are on Vito.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'from-old-server') && str_contains((string) $process->input, '#/home/deskexample/desk.example\1#g'));
 });

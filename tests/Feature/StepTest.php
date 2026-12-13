@@ -161,13 +161,13 @@ test('cron jobs of a site start in vito only after dns was switched', function (
     $steps = MigrationStep::query()->where('site_id', $this->site->id)->where('target_server_id', $this->a->id)->orderBy('position')->get()->keyBy(fn ($step) => $step->type->value);
 
     $this->post(route('steps.run', $steps['create_site']));
-    Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/cronjobs'));
+    Http::assertNotSent(fn ($request) => str_ends_with($request->url(), '/cron-jobs'));
 
     $steps->reject(fn ($step, $type) => in_array($type, ['create_site', 'enable_ssl']))->each(fn ($step) => $step->fill(['status' => StepStatus::Done])->save());
     $this->post(route('steps.run', $steps['enable_ssl']));
 
     expect($steps['enable_ssl']->refresh())->status->toBe(StepStatus::Done)->output->toContain('1 scheduled command created');
-    Http::assertSent(fn ($request) => $request->url() === 'https://vito.test/api/projects/3/servers/40/cronjobs'
+    Http::assertSent(fn ($request) => $request->url() === 'https://vito.test/api/projects/3/servers/40/cron-jobs'
         && $request['command'] === 'php /home/asite/a.example/artisan schedule:run' && $request['user'] === 'asite' && $request['custom'] === '* * * * *');
 });
 

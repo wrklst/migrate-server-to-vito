@@ -404,6 +404,8 @@ class VolumeTransfer
             [ -f "\$file" ] || continue
             name=\$(basename "\$file")
             [ -e "/etc/nginx/conf.d/\$name" ] && { echo "present \$name"; continue; }
+            # Compression is set up for every site by the migrator itself; Forge's own file would say it twice.
+            [ "\$name" = gzip.conf ] && continue
             cp "\$file" "/etc/nginx/conf.d/\$name"
             if nginx -t > /dev/null 2>&1; then echo "added \$name"; else rm -f "/etc/nginx/conf.d/\$name"; echo "refused \$name"; fi
         done

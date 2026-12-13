@@ -261,7 +261,7 @@ class VitoClient extends ApiClient
 
     public function createCronJob(Server $server, string $user, string $command, string $expression): void
     {
-        $this->forServer($server)->post('cronjobs', [
+        $this->forServer($server)->post('cron-jobs', [
             'command' => $command,
             'user' => $user,
             'frequency' => 'custom',

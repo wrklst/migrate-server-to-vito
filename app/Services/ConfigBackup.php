@@ -226,6 +226,8 @@ class ConfigBackup
         $body = (string) preg_replace([
             '/^[ \t]*include\s+forge-conf\/[^;]*;[ \t]*\n?/m',
             '/^[ \t]*(access_log|error_log|index|root|server_tokens)\s[^;]*;[ \t]*\n?/m',
+            // How TLS is spoken is said once, by the new vhost; Forge's lines name files the new server does not have.
+            '/^[ \t]*ssl_\w+\s[^;]*;[ \t]*\n?/m',
             '/^[ \t]*location\s+~\s+\/\\\.\(\?!well-known\)\.\*\s*\{[^}]*\}[ \t]*\n?/m',
         ], '', $body);
 
@@ -241,7 +243,7 @@ class ConfigBackup
      *
      * @return array{fullchain: string, privkey: string, expires: Carbon}|null
      */
-    public static function certificate(Server $server, Site $site): ?array
+    public static function certificate(Server $server, Site $site, ?array $hostnames = null): ?array
     {
         $path = self::path($server);
 
@@ -260,7 +262,7 @@ class ConfigBackup
         $expires = Carbon::createFromTimestamp($parsed['validTo_time_t']);
         $names = array_map(fn (string $name) => Str::after(trim($name), 'DNS:'), explode(',', $parsed['extensions']['subjectAltName'] ?? ''));
 
-        if ($expires->lt(now()->addDays(3)) || array_diff($site->hostnames(), $names) !== []) {
+        if ($expires->lt(now()->addDays(3)) || array_diff($hostnames ?? $site->hostnames(), $names) !== []) {
             return null;
         }
 

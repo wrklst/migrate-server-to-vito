@@ -77,6 +77,10 @@ class VitoSiteSetup
             $lines[] = $this->ensureCertificate($site, $target);
         }
 
+        if ($elsewhere = array_values(array_diff($site->hostnames(), $this->certificateNames($site, $target)))) {
+            $lines[] = '! '.implode(', ', $elsewhere).' '.(count($elsewhere) === 1 ? 'leads' : 'lead').' to another server of the inventory, so the certificate does not cover '.(count($elsewhere) === 1 ? 'it' : 'them').'. The site still answers under '.(count($elsewhere) === 1 ? 'that name' : 'those names').' here.';
+        }
+
         // A site whose vhost passed requests on to an application keeps doing so, with the rules it had for that.
         if (filled($probe['proxy'] ?? null)) {
             $proxied = ConfigBackup::proxied($source, $site)
@@ -137,7 +141,7 @@ class VitoSiteSetup
 
             if (trim($this->root($target, '[ -d '.self::CARRIED_OVER."/{$site->domain} ] && echo carried || echo own")) === 'carried'
                 && $this->replaceCarriedOverCertificate($site, $target, TransferScript::webRoot(Panel::Vito, $site, $path)) === null) {
-                throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $site->hostnames()).'. The site runs on the certificate it had on SpinupWP, which does not renew. '
+                throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $this->certificateNames($site, $target)).'. The site runs on the certificate it had on SpinupWP, which does not renew. '
                     .Str::limit($this->root($target, "tail -n 6 /root/certbot-{$site->domain}.log 2>/dev/null || true"), 400));
             }
 
@@ -153,7 +157,7 @@ class VitoSiteSetup
 
         $user = $site->systemUser();
         $path = TransferScript::webRoot(Panel::Vito, $site, $path);
-        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $this->certificateNames($site, $target)));
 
         $this->root($target, <<<BASH
         [ -f /root/{$user}.crontab ] && crontab -u {$user} /root/{$user}.crontab
@@ -463,7 +467,7 @@ class VitoSiteSetup
             return [$live, 'A certificate is in place.'];
         }
 
-        $old = ConfigBackup::certificate($source, $site);
+        $old = ConfigBackup::certificate($source, $site, $this->certificateNames($site, $target));
 
         if ($state === 'carried') {
             return [$carried, 'The certificate the site had on SpinupWP is in place'.($old ? ', valid until '.$old['expires']->toFormattedDateString() : '').'.'];
@@ -486,7 +490,7 @@ class VitoSiteSetup
      */
     private function replaceCarriedOverCertificate(Site $site, Server $target, string $path): ?string
     {
-        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $this->certificateNames($site, $target)));
         $live = "/etc/letsencrypt/live/{$site->domain}";
         $carried = self::CARRIED_OVER."/{$site->domain}";
 
@@ -506,7 +510,7 @@ class VitoSiteSetup
      */
     private function ensureCertificateOverHttp(Site $site, Server $target, string $path): string
     {
-        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $this->certificateNames($site, $target)));
 
         $state = trim($this->root($target, <<<BASH
         if [ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ]; then echo present; exit 0; fi
@@ -517,7 +521,7 @@ class VitoSiteSetup
         return match (true) {
             str_ends_with($state, 'present') => 'A certificate is in place.',
             str_ends_with($state, 'issued') => 'A Let\'s Encrypt certificate was issued over HTTP; it renews by itself.',
-            default => throw new RuntimeException("Let's Encrypt did not issue a certificate for ".implode(', ', $site->hostnames()).'. Every one of these names has to point at '.$target->ip_address.'. '.Str::limit($state, 400)),
+            default => throw new RuntimeException("Let's Encrypt did not issue a certificate for ".implode(', ', $this->certificateNames($site, $target)).'. Every one of these names has to point at '.$target->ip_address.'. '.Str::limit($state, 400)),
         };
     }
 
@@ -715,6 +719,35 @@ class VitoSiteSetup
         {$body}
         }
         NGX;
+    }
+
+    /**
+     * The names of a site a certificate can be asked for on this server. A name that leads to another server of
+     * the inventory is answered there: Let's Encrypt would look for the proof on that server and refuse. The site
+     * still answers under such a name here, for whoever passes requests on to it.
+     *
+     * @return list<string>
+     */
+    public function certificateNames(Site $site, Server $target): array
+    {
+        return array_values(array_filter($site->hostnames(), function (string $host) use ($site, $target): bool {
+            if ($host === $site->domain) {
+                return true;
+            }
+
+            $addresses = $this->addressesOf($host);
+
+            return $addresses === [] || in_array($target->ip_address, $addresses, true)
+                || ! Server::query()->whereIn('ip_address', $addresses)->whereKeyNot($target->id)->exists();
+        }));
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function addressesOf(string $host): array
+    {
+        return rescue(fn () => gethostbynamel($host.'.') ?: [], [], report: false);
     }
 
     private function root(Server $server, string $script): string

@@ -364,6 +364,55 @@ class DockerApps
     }
 
     /**
+     * The nightly backup of a site saves its directory. A database in a container keeps its data in a Docker
+     * volume, outside of it, so a program on the server dumps every such database into the directory of its
+     * Compose project shortly before, and the dump travels with the backup of the site.
+     */
+    public function installDumps(Server $target): string
+    {
+        $script = <<<'BASH'
+        cat > /usr/local/bin/vito-docker-dumps <<'PROGRAM'
+        #!/bin/bash
+        # Written by the Vito migrator. Dumps every PostgreSQL, MySQL and MariaDB that runs in a container of a
+        # Compose project into <directory of the project>/.dumps, so that the backup of the site holds it.
+        set -uo pipefail
+        umask 077
+        status=0
+        for id in $(docker ps -q); do
+            image=$(docker inspect -f '{{.Config.Image}}' "$id")
+            name=$(docker inspect -f '{{.Name}}' "$id" | sed 's#^/##')
+            dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id" 2>/dev/null)
+            [ -n "$dir" ] && [ -d "$dir" ] || continue
+            case "$image" in
+                *postgres*|*pgvector*|*postgis*|*timescale*) dump='pg_dumpall -U "${POSTGRES_USER:-postgres}"' ;;
+                *mysql*|*mariadb*|*percona*) dump='$(command -v mariadb-dump || command -v mysqldump) --all-databases --single-transaction -uroot -p"${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}"' ;;
+                *) continue ;;
+            esac
+            mkdir -p "$dir/.dumps"
+            file="$dir/.dumps/$name.sql.gz"
+            if docker exec "$id" sh -c "$dump" | gzip -c > "$file.part" && gzip -t "$file.part" && [ "$(gunzip -c "$file.part" | tail -c 400 | grep -cE 'dump complete|Dump completed')" -gt 0 ]; then
+                mv "$file.part" "$file"
+                echo "dumped $name $(wc -c < "$file" | tr -d ' ')"
+            else
+                rm -f "$file.part"; echo "FAILED $name" >&2; status=1
+            fi
+            chown -R --reference="$dir" "$dir/.dumps"
+        done
+        exit $status
+        PROGRAM
+        chmod 755 /usr/local/bin/vito-docker-dumps
+        /usr/local/bin/vito-docker-dumps
+        BASH;
+
+        $output = Process::timeout(3600)->input($script)->run($this->ssh($target, TransferScript::loginUser(Panel::Vito))." 'sudo bash -s'")->throw()->output();
+
+        preg_match_all('/^dumped (\S+) (\d+)$/m', $output, $dumped, PREG_SET_ORDER);
+
+        return 'Docker: databases in containers are dumped into `.dumps` in the directory of their project every night, before the backup of the site, which saves the directory and not the Docker volumes'
+            .($dumped ? '. First dumps: '.collect($dumped)->map(fn (array $dump) => "{$dump[1]} (".bytes((int) $dump[2]).')')->implode(', ') : '').'.';
+    }
+
+    /**
      * Shell commands that replace the old directory of every site with its new one in the text files of a
      * directory: scripts and notes that name a path in full.
      *

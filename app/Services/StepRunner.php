@@ -1071,7 +1071,18 @@ class StepRunner
             : [];
 
         if ($started !== []) {
-            return implode("\n", ["Restored {$restored['files']} files to {$path} from the volume.", ...$started]);
+            // The backups of the sites save their directories; what a database in a container holds is dumped
+            // into them every night. The dumps of every project are taken by one program, scheduled once.
+            $started[] = app(DockerApps::class)->installDumps($step->targetServer);
+            $mount = $this->serverStep($step, StepType::MountVolume);
+
+            if ($mount !== null && ! $mount->metaValue('docker_dumps')) {
+                VitoClient::make()->createCronJob($step->targetServer, 'root', '/usr/local/bin/vito-docker-dumps > /dev/null', '30 0 * * *');
+                $mount->mergeMeta(['docker_dumps' => true]);
+                $mount->save();
+            }
+
+            return implode("\n", ["Restored {$restored['files']} files to {$path} from the volume.", ...$started, 'Docker: the dumps are scheduled in Vito as a cron job of root at 00:30.']);
         }
 
         return "Restored {$restored['files']} files and {$restored['tables']} database tables to {$path}".($volume ? ' from the volume' : '').'; the database credentials of the new server are in the configuration of the site.';

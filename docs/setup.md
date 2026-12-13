@@ -60,6 +60,11 @@ What happens, step by step:
 | Attach the volume to the rebuilt server | Installs Docker, creates the volumes with their Compose labels and fills them, loads the images. A volume is filled once only |
 | Restore the site | Starts the project with `docker compose up -d` in its new directory and waits until every container is up and healthy. Mounted directories keep the owners they had inside the containers; scripts and Compose files that named the old directory by its full path name the new one |
 
+The nightly backup of a site saves the directory of the site, not Docker's volumes. So a program on the server
+(`/usr/local/bin/vito-docker-dumps`, a cron job of root in Vito at 00:30) dumps every PostgreSQL, MySQL and MariaDB
+that runs in a container into `.dumps` in the directory of its Compose project, where the backup picks it up. Data
+that an application keeps in a volume as plain files is not in the backup of the site.
+
 Docker is operated by root (or the `vito` user with sudo) on the rebuilt server. The user of a site owns the
 files of its project and cannot talk to Docker. Scripts that lay in the home directory of the `forge` user beside
 the sites are copied to `/home/vito/from-old-server`, with the paths of the sites adjusted.

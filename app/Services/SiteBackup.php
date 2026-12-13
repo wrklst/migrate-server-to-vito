@@ -256,7 +256,8 @@ class SiteBackup
         rm -rf \$S
         # The site has to be able to log in with what its configuration says.
         {$login}
-        echo "files=\$FILES tables=\$(mysql -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{$database}'")"
+        # A server without a database server of its own has no tables to count.
+        echo "files=\$FILES tables=\$(mysql -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{$database}'" 2>/dev/null || echo 0)"
         BASH;
 
         $output = Process::timeout(7200)->input($script)->run("{$ssh} 'sudo bash -s'")->throw()->output();

@@ -537,3 +537,21 @@ test('on the rebuilt server docker and the mail server come back before the site
     // The directories of the sites are named where they are on Vito.
     Process::assertRan(fn ($process) => str_contains((string) $process->input, 'from-old-server') && str_contains((string) $process->input, '#/home/deskexample/desk.example\1#g'));
 });
+
+test('databases in containers are dumped into the directory of their project, where the backup of the site finds them', function () {
+    $vito = Server::factory()->create(['name' => 'forge-one', 'panel' => Panel::Vito]);
+    Process::fake(fn () => Process::result("dumped desk-postgres-1 4096\n"));
+
+    expect(app(DockerApps::class)->installDumps($vito))->toContain('First dumps: desk-postgres-1 (4 KB)');
+
+    Process::assertRan(function ($process) {
+        $script = (string) $process->input;
+        $file = tempnam(sys_get_temp_dir(), 'docker-dumps');
+        file_put_contents($file, $script);
+        exec('bash -n '.escapeshellarg($file).' 2>&1', $output, $code);
+        unlink($file);
+
+        return $code === 0 && str_contains($script, 'cat > /usr/local/bin/vito-docker-dumps')
+            && str_contains($script, 'file="$dir/.dumps/$name.sql.gz"') && str_contains($script, 'chown -R --reference="$dir" "$dir/.dumps"');
+    });
+});

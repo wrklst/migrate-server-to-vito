@@ -82,6 +82,41 @@ volume and the Hetzner snapshot of the old server; both are at Hetzner, and noth
 
 The volume is billed by Hetzner from the step that creates it to the step that deletes it.
 
+## A stand-in for sites that must not go offline (`offline_volume` with `--live`)
+
+A rebuild in place takes every site of the server offline for the time of the copy and the rebuild. A site that
+cannot afford that gets a stand-in: another server answers for it in the meantime.
+
+```
+php artisan migrator:standin <name> --for=<server> --type=<hetzner type>
+php artisan migrator:plan:create <server> --project=<project> --strategy=offline_volume --parking=<name> --live=<domain>
+```
+
+`migrator:standin` creates a server at Hetzner next to the old one: same project, same location, same private
+networks. It is billed by the hour until you delete it. A server that is on Vito already can stand in as well.
+
+For every site named with `--live`:
+
+1. *Copy the running site and what it needs to the stand-in server*: files, the home directory of the old user,
+   fonts, the browsers of Puppeteer, the configuration of the web server and the certificate travel from server to
+   server while the site runs. The old server is only read. The stand-in gets the packages and software the old
+   server had.
+2. The site is created, restored and set up on the stand-in by the same steps that restore it on its own server
+   later. Its background processes start, what it schedules does not yet.
+3. *Verify the site on the target*: by hand, against the address of the stand-in. DNS is not touched before this
+   step is ticked off.
+4. *Point DNS at the target*. Files the site wrote on the old server in its last minutes are handed over.
+5. The server is rebuilt like any other; the step that takes it offline refuses to run before the stand-in answers.
+6. On the rebuilt server the site is restored from the volume as it was, *brought up to date from the stand-in*
+   (its directory is mirrored), looked at again, and DNS comes back.
+
+Afterwards delete the stand-in at Hetzner and in Vito; the plan does not do that.
+
+What it needs: the site keeps its data elsewhere. A site with a database or Docker volumes on the server itself
+would write into a copy on the stand-in, so the copy step refuses it. Queues and caches in a local Redis start
+empty on the stand-in: a job that was started on one server and asked for on the other in the second DNS moved is
+lost. The machine that runs the migrator needs its SSH key in an agent, which it lends to the servers for the copy.
+
 ## Sites that are deployed from a repository
 
 A site SpinupWP deployed from Git comes to Vito with releases, so that a push never serves a half-updated

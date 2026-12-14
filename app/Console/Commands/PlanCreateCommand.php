@@ -15,7 +15,8 @@ use InvalidArgumentException;
     {servers* : The SpinupWP or Forge servers in the order they are recycled, by name or IP address}
     {--project= : Name or ID of the Vito project the rebuilt servers are added to}
     {--strategy=in_place : in_place (every site returns to its machine), rotate (most sites move once), offline_volume (the server is rebuilt in place, its sites wait on a Hetzner volume; DNS stays untouched) or offline (the same with the sites waiting on this machine: sites are saved to this machine, the server is rebuilt, the sites are restored; DNS stays untouched)}
-    {--parking= : A server already on Vito to park sites on; without it the first server is emptied onto the second}
+    {--parking= : A server already on Vito to park sites on; without it the first server is emptied onto the second. With --live: the stand-in server}
+    {--live=* : With offline_volume: a site that must not go offline. It is copied to the stand-in server (--parking) while it runs, DNS points there while its server is rebuilt, and it comes back afterwards}
     {--replace : Discard the existing plan and its progress}')]
 #[Description('Create the migration plan. Changes nothing on any server.')]
 class PlanCreateCommand extends MigratorCommand
@@ -39,7 +40,9 @@ class PlanCreateCommand extends MigratorCommand
                 ?? throw new InvalidArgumentException('Pick the Vito project with --project. Projects: '.$projects->pluck('name')->implode(', '));
         }
 
-        $plan = app(PlanBuilder::class)->build($strategy, $servers, $parking, $project);
+        $live = collect($this->option('live'))->map(fn (string $domain) => $this->site($domain));
+
+        $plan = app(PlanBuilder::class)->build($strategy, $servers, $parking, $project, $live);
 
         return [
             'created' => true,

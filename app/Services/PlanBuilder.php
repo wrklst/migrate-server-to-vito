@@ -34,12 +34,17 @@ class PlanBuilder
      * @param  Collection<int, Server>  $servers  In the order they are recycled.
      * @param  array{id: int, name: string}|null  $vitoProject  The Vito project the rebuilt servers are added to.
      */
-    public function build(PlanStrategy $strategy, Collection $servers, ?Server $parking = null, ?array $vitoProject = null): MigrationPlan
+    public function build(PlanStrategy $strategy, Collection $servers, ?Server $parking = null, ?array $vitoProject = null, ?Collection $live = null): MigrationPlan
     {
         $servers = $servers->values();
+        $live ??= collect();
 
         if ($strategy->restoresFromBackup()) {
-            return $this->buildFromBackup($strategy, $servers, $parking, $vitoProject);
+            return $this->buildFromBackup($strategy, $servers, $parking, $vitoProject, $live);
+        }
+
+        if ($live->isNotEmpty()) {
+            throw new InvalidArgumentException('Sites that stay reachable on a stand-in server belong to a rebuild in place with a volume. With the other strategies every site moves while it runs anyway.');
         }
 
         if ($servers->count() < ($parking ? 1 : 2)) {
@@ -140,17 +145,40 @@ class PlanBuilder
      * Nothing can be looked up on a server once it is wiped, so every site first gets its settings recorded and
      * its backup rehearsed while it is still running. The sites only go offline once all of that is there.
      *
+     * A site that must not go offline gets a stand-in: it is copied to another server while it runs, looked at
+     * there, and DNS is pointed at the stand-in. Its own server is rebuilt like the others, the site is restored on
+     * it with everything it needs, brought up to date from the stand-in, looked at again, and DNS comes back.
+     *
      * @param  Collection<int, Server>  $servers
      * @param  array{id: int, name: string}|null  $vitoProject
+     * @param  Collection<int, Site>  $live  Sites that stay reachable on the stand-in server while theirs is rebuilt.
      */
-    private function buildFromBackup(PlanStrategy $strategy, Collection $servers, ?Server $parking, ?array $vitoProject): MigrationPlan
+    private function buildFromBackup(PlanStrategy $strategy, Collection $servers, ?Server $parking, ?array $vitoProject, Collection $live): MigrationPlan
     {
         if ($servers->isEmpty()) {
             throw new InvalidArgumentException('Select at least one server.');
         }
 
-        if ($parking) {
-            throw new InvalidArgumentException('Rebuilding in place needs no server to park sites on: the sites wait in the backup on this machine.');
+        if ($parking && $live->isEmpty()) {
+            throw new InvalidArgumentException('Rebuilding in place needs no server to park sites on: the sites wait in the backup on this machine. Name the sites that have to stay reachable with --live to give them a stand-in there.');
+        }
+
+        if ($live->isNotEmpty()) {
+            if (! $strategy->usesVolume()) {
+                throw new InvalidArgumentException('A stand-in for sites that stay reachable is built for the rebuild in place with a volume.');
+            }
+
+            if ($parking === null || ! in_array($parking->panel, [Panel::Vito, Panel::Wiped], true) || $servers->contains('id', $parking->id)) {
+                throw new InvalidArgumentException('Name the stand-in server with --parking: a server that is on Vito already, or a fresh one made with migrator:standin.');
+            }
+
+            if ($parking->panel === Panel::Wiped && $parking->hetzner_id === null) {
+                throw new InvalidArgumentException("{$parking->name} is not on Vito yet and in no connected Hetzner project, so it cannot be prepared from here.");
+            }
+
+            if (($foreign = $live->reject(fn (Site $site) => $servers->contains('id', $site->current_server_id) && Server::query()->find($site->current_server_id)?->panel === Panel::Forge))->isNotEmpty()) {
+                throw new InvalidArgumentException('A stand-in is built for sites on the Forge servers of the plan. Not among them: '.$foreign->pluck('domain')->implode(', ').'.');
+            }
         }
 
         // Forge servers are rebuilt in place with a volume only: their sites, databases and configuration are read
@@ -172,9 +200,9 @@ class PlanBuilder
         $sites = Site::query()->whereIn('current_server_id', $servers->pluck('id')->all())->orderBy('domain')->get();
         $groups = $servers->mapWithKeys(fn (Server $server) => [$server->id => $sites->where('current_server_id', $server->id)->values()]);
 
-        foreach ($servers as $server) {
-            $this->startRound("Rebuild {$server->name} in place");
+        $standInReady = $parking === null || $parking->panel === Panel::Vito;
 
+        foreach ($servers as $server) {
             $attributes = fn (Site $site, Panel $target) => [
                 'site_id' => $site->id,
                 'source_server_id' => $server->id,
@@ -182,8 +210,38 @@ class PlanBuilder
                 'source_panel' => $server->panel,
                 'target_panel' => $target,
             ];
+            $staying = $groups[$server->id]->filter(fn (Site $site) => $live->contains('id', $site->id))->values();
 
-            foreach ($groups[$server->id] as $site) {
+            if ($staying->isNotEmpty()) {
+                $this->startRound("Stand in on {$parking->name} for what has to stay reachable on {$server->name}");
+
+                if (! $standInReady) {
+                    // It gets the services of the server it stands in for.
+                    $this->addGroup("Make {$parking->name} a Vito server", [StepType::AuthorizeKey, StepType::AddToVito, StepType::WaitVitoReady], [
+                        'target_server_id' => $parking->id,
+                        'source_panel' => Panel::Wiped,
+                        'target_panel' => Panel::Vito,
+                    ], [StepType::AddToVito->value => ['meta' => ['services' => VitoServices::toText(VitoServices::for($server))]]]);
+                    $standInReady = true;
+                }
+
+                foreach ($staying as $site) {
+                    $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, $server->panel));
+                    $this->addGroup("{$site->domain}: stand in on {$parking->name}", [
+                        StepType::CopyLive,
+                        StepType::CreateSite,
+                        StepType::RestoreSite,
+                        StepType::ConfigureSite,
+                        StepType::VerifySite,
+                        StepType::SwitchDns,
+                        StepType::EnableSsl,
+                    ], [...$attributes($site, Panel::Vito), 'target_server_id' => $parking->id]);
+                }
+            }
+
+            $this->startRound("Rebuild {$server->name} in place");
+
+            foreach ($groups[$server->id]->reject(fn (Site $site) => $staying->contains('id', $site->id)) as $site) {
                 // With a volume nothing travels to this machine: the site is measured and its database read instead.
                 $strategy->usesVolume()
                     ? $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, $server->panel))
@@ -222,6 +280,23 @@ class PlanBuilder
             ]);
 
             foreach ($groups[$server->id] as $site) {
+                if ($staying->contains('id', $site->id)) {
+                    // What the stand-in took in since it took over comes back before DNS does.
+                    $fromStandIn = ['source_server_id' => $parking->id, 'source_panel' => Panel::Vito];
+
+                    $this->addGroup("{$site->domain}: restore on {$server->name} and come back from {$parking->name}", [
+                        StepType::CreateSite,
+                        StepType::RestoreSite,
+                        StepType::ConfigureSite,
+                        StepType::SyncBack,
+                        StepType::VerifySite,
+                        StepType::SwitchDns,
+                        StepType::EnableSsl,
+                    ], $attributes($site, Panel::Vito), [StepType::SyncBack->value => $fromStandIn, StepType::SwitchDns->value => $fromStandIn]);
+
+                    continue;
+                }
+
                 $this->addGroup("{$site->domain}: restore on {$server->name}", [
                     StepType::CreateSite,
                     StepType::RestoreSite,
@@ -364,14 +439,16 @@ class PlanBuilder
     /**
      * @param  list<StepType>  $types
      * @param  array<string, mixed>  $attributes
+     * @param  array<string, array<string, mixed>>  $overrides  What single steps of the group have that the others do not, by type.
      */
-    private function addGroup(string $title, array $types, array $attributes): void
+    private function addGroup(string $title, array $types, array $attributes, array $overrides = []): void
     {
         $key = 'g'.(count(array_unique(array_column($this->steps, 'group_key'))) + 1);
 
         foreach ($types as $type) {
             $this->steps[] = [
                 ...$attributes,
+                ...($overrides[$type->value] ?? []),
                 'round' => $this->round,
                 'round_title' => $this->roundTitle,
                 'group_key' => $key,

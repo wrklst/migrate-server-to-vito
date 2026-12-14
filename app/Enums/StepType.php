@@ -32,6 +32,8 @@ enum StepType: string
     case CopyToVolume = 'copy_to_volume';
     case MountVolume = 'mount_volume';
     case RemoveVolume = 'remove_volume';
+    case CopyLive = 'copy_live';
+    case SyncBack = 'sync_back';
 
     public function label(): string
     {
@@ -64,6 +66,8 @@ enum StepType: string
             self::CopyToVolume => 'Copy sites and configuration to the volume through the rescue system',
             self::MountVolume => 'Attach the volume to the rebuilt server',
             self::RemoveVolume => 'Delete the volume with the copy of the sites',
+            self::CopyLive => 'Copy the running site and what it needs to the stand-in server',
+            self::SyncBack => 'Bring the site up to date from the stand-in server',
         };
     }
 

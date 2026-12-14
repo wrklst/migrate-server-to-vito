@@ -51,6 +51,10 @@ class StepRunner
                 $step->fill(['status' => StepStatus::Waiting, 'output' => 'Saving the site to this machine. Large sites take an hour or more; the result appears here when it is done.'])->save();
             }
 
+            if (in_array($step->type, [StepType::CopyLive, StepType::SyncBack], true)) {
+                $step->fill(['status' => StepStatus::Waiting, 'output' => 'Copying from server to server while the site runs. Some gigabytes take a few minutes; the result appears here when it is done.'])->save();
+            }
+
             $output = match ($step->type) {
                 StepType::CreateSite => $this->createSite($step),
                 StepType::VerifyMove => $this->verifyMove($step),
@@ -76,6 +80,8 @@ class StepRunner
                 StepType::CopyToVolume => $this->copyToVolume($step),
                 StepType::MountVolume => $this->mountVolume($step),
                 StepType::RemoveVolume => $this->removeVolume($step),
+                StepType::CopyLive => $this->copyLive($step),
+                StepType::SyncBack => $this->syncBack($step),
                 default => throw new StepBlocked('This step is done by hand. Mark it as done once you finished it.'),
             };
 
@@ -101,7 +107,7 @@ class StepRunner
         try {
             $this->guard($step, callsApi: false);
 
-            if ($step->type === StepType::SwitchDns) {
+            if ($step->type === StepType::SwitchDns && $this->standInLeg($step) !== 'out') {
                 $this->arrive($step);
             }
 
@@ -319,7 +325,14 @@ class StepRunner
 
         $step->mergeMeta(['configured' => true]);
 
-        return implode("\n", $lines);
+        // A stand-in is looked at before DNS points at it, and that needs its background processes. Their queues
+        // are on the server they run on, so nothing is worked on twice. What is scheduled starts with the last step.
+        if ($this->standInLeg($step) === 'out') {
+            $step->save();
+            $lines[] = trim($this->startScheduledWork($step, $created, (string) $this->servedFrom($step, $created), workersOnly: true));
+        }
+
+        return implode("\n", array_filter($lines));
     }
 
     /**
@@ -501,9 +514,146 @@ class StepRunner
             $lines[] = "! {$hostname} has no A, AAAA or CNAME record at a connected DNS provider. If its DNS is hosted elsewhere, point it at {$target->ip_address} by hand.";
         }
 
-        $this->arrive($step);
+        $leg = $this->standInLeg($step);
+
+        // On a stand-in the site is a guest: where it lives stays its own server.
+        if ($leg !== 'out') {
+            $this->arrive($step);
+        }
+
+        if ($leg !== null) {
+            $lines[] = rescue(fn () => $this->handOver($step, $leg), '! What the site wrote on '.$source->name.' in its last minutes could not be handed over. Compare the storage directories by hand.', report: false);
+        }
+
+        return implode("\n", array_filter($lines));
+    }
+
+    /**
+     * Whether a step belongs to a site that stays reachable on a stand-in server while its own is rebuilt, and
+     * which way it goes: "out" to the stand-in, or "back" to its own server.
+     */
+    private function standInLeg(MigrationStep $step): ?string
+    {
+        if ($step->site_id === null || ! $step->plan->strategy->restoresFromBackup()) {
+            return null;
+        }
+
+        if ($step->source_server_id !== $step->target_server_id) {
+            return $step->target_server_id === $step->site->target_server_id ? 'back' : 'out';
+        }
+
+        // The steps that restore the site on its own server name that server on both sides.
+        return $step->sibling(StepType::SyncBack) !== null ? 'back' : null;
+    }
+
+    /**
+     * The step that copied a site to its stand-in, from any step of the plan about that site.
+     */
+    private function liveCopyOf(MigrationStep $step): ?MigrationStep
+    {
+        return MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CopyLive)->where('site_id', $step->site_id)->first();
+    }
+
+    /**
+     * Copy a running site to its stand-in server, with what it needs of its old server: the home directory of
+     * the old user, fonts, the browsers of Puppeteer, the configuration of the web server. Then the stand-in gets
+     * the software the old server had. The old server is only read.
+     */
+    private function copyLive(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $source = $step->sourceServer;
+        $target = $step->targetServer;
+        $capture = $this->captureOf($step);
+
+        if ($capture?->status !== StepStatus::Done) {
+            throw new StepBlocked("Record the settings of {$site->domain} first.");
+        }
+
+        if ($target->panel !== Panel::Vito || $target->vito_id === null || $target->vito_status !== 'ready') {
+            throw new StepBlocked("{$target->name} is not ready on Vito yet.");
+        }
+
+        // Two servers that answer for one site share what the site keeps elsewhere, never what it keeps on itself.
+        if ($capture->metaValue('database') !== null) {
+            throw new StepBlocked("{$site->domain} keeps its database on {$source->name}. On a stand-in it would write into a copy, and what it wrote there would be lost on the way back. Such a site moves with its server.");
+        }
+
+        if (($capture->metaValue('docker')['projects'] ?? []) !== []) {
+            throw new StepBlocked("{$site->domain} runs in Docker with volumes on {$source->name}; a stand-in is built for sites that keep their data elsewhere.");
+        }
+
+        $copied = app(LiveCopy::class)->run($source, collect([$site]), $target);
+        $files = $copied['sites'][$site->domain] ?? throw new RuntimeException("{$site->domain} did not arrive on {$target->name}.");
+        $release = $capture->metaValue('release')['forge_release'] ?? '';
+
+        if ($files['files'] === 0) {
+            throw new RuntimeException("No file of {$site->domain} arrived on {$target->name}.");
+        }
+
+        if ($files['release'] !== $release) {
+            throw new StepBlocked("{$site->domain} was deployed since its settings were recorded: release {$files['release']} is live, {$release} was recorded. Record its settings again, then copy again.");
+        }
+
+        $extras = HostExtras::of($source);
+
+        if (($extras['software']['fonts']['files'] ?? 0) > 0 && ($copied['fonts'] === null || $copied['fonts']['files'] < $copied['fonts']['source'])) {
+            throw new RuntimeException('The fonts in /usr/local/share/fonts did not arrive completely on '.$target->name.'.');
+        }
+
+        $step->mergeMeta(['copied' => [$site->domain => ['files' => $files['files']]]]);
+        $step->save();
+
+        $lines = [
+            'Copied while the site runs: '.number_format($files['files'])." files of {$site->domain} (release {$release}), the home directory of the old user, and the configuration of the web server. {$source->name} was only read.",
+            in_array($site->domain, $copied['certificates'], true)
+                ? 'The certificate of the site came along, so the stand-in can answer over HTTPS before DNS points at it.'
+                : '! The certificate of the site could not be read on '.$source->name.'. Without it the stand-in cannot answer over HTTPS before DNS points at it.',
+            ...rescue(fn () => app(VolumeTransfer::class)->restoreWebServerExtras($target), [], report: false),
+            ...app(HostExtras::class)->restore($target, $extras, '/home/'.TransferScript::loginUser($step->source_panel)),
+        ];
+
+        if (collect($lines)->contains(fn (string $line) => str_starts_with($line, '! This software') || str_starts_with($line, '! Only'))) {
+            throw new RuntimeException(implode("\n", $lines));
+        }
 
         return implode("\n", $lines);
+    }
+
+    /**
+     * On the way back: the site was restored on its rebuilt server as it was when the stand-in took over. Now it
+     * gets what the stand-in holds.
+     */
+    private function syncBack(MigrationStep $step): string
+    {
+        $created = $step->sibling(StepType::CreateSite);
+        $path = TransferScript::sitePath(Panel::Vito, $step->site, $created?->metaValue('path'));
+
+        if ($step->sibling(StepType::ConfigureSite)?->status !== StepStatus::Done) {
+            throw new StepBlocked('Set the site up on its rebuilt server first.');
+        }
+
+        $files = app(LiveCopy::class)->syncBack($step->sourceServer, $step->targetServer, $path);
+
+        return "{$path} is as it is on {$step->sourceServer->name}: ".number_format($files).' files, with what was uploaded, made and deployed there since it took over. Look at the site here before DNS comes back.';
+    }
+
+    /**
+     * After DNS moved: hand over the files the site wrote into its storage on the server it left since it was copied.
+     */
+    private function handOver(MigrationStep $step, string $leg): ?string
+    {
+        $site = $step->site;
+        $created = $step->sibling(StepType::CreateSite);
+        $user = $created?->metaValue('user', $site->systemUser()) ?? $site->systemUser();
+        $base = TransferScript::sitePath(Panel::Vito, $site, $created?->metaValue('path'));
+        $released = $this->captureOf($step)?->metaValue('release') !== null;
+        $onVito = ($released ? $base.'/'.ReleaseDeployment::DIRECTORY.'/shared' : $base).'/storage/app';
+        $from = $leg === 'out' ? TransferScript::sitePath(Panel::Forge, $site).'/storage/app' : $onVito;
+
+        $handed = app(LiveCopy::class)->handOver($step->sourceServer, $leg === 'out' ? Panel::Forge : Panel::Vito, $from, $step->targetServer, $onVito, $user);
+
+        return $handed > 0 ? "{$handed} ".Str::plural('file', $handed)." the site wrote on {$step->sourceServer->name} since it was copied ".($handed === 1 ? 'was' : 'were').' handed over.' : null;
     }
 
     /**
@@ -696,17 +846,19 @@ class StepRunner
      * Create the scheduled commands and the background processes a site had in its old panel as cron jobs and
      * workers in Vito. They start with the last step, so nothing ran twice while the old copy was still live.
      */
-    private function startScheduledWork(MigrationStep $step, MigrationStep $created, string $path): string
+    private function startScheduledWork(MigrationStep $step, MigrationStep $created, string $path, bool $workersOnly = false): string
     {
         if ($step->metaValue('work_started')) {
             return '';
         }
 
+        // The workers of a stand-in were started when it was set up, by the step before.
+        $workersCreated = $step->metaValue('workers_created') || $step->sibling(StepType::ConfigureSite)?->metaValue('workers_created');
         $client = VitoClient::make();
         $user = $created->metaValue('user', $step->site->systemUser());
         $php = 'php'.VitoServices::phpVersion();
-        $jobs = SetupItem::query()->where('site_id', $step->site_id)->where('key', 'cron')->value('data')['jobs'] ?? [];
-        $processes = $step->metaValue('workers_created') ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'workers')->value('data')['processes'] ?? []);
+        $jobs = $workersOnly ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'cron')->value('data')['jobs'] ?? []);
+        $processes = $workersCreated ? [] : (SetupItem::query()->where('site_id', $step->site_id)->where('key', 'workers')->value('data')['processes'] ?? []);
 
         foreach ($jobs as $job) {
             // Forge ran a site with releases from {path}/current; on Vito the path given here is that directory already.
@@ -726,7 +878,7 @@ class StepRunner
         // Jobs the one user of the old server had scheduled itself that run something in the directory of this site.
         $own = [];
 
-        if (($hand = $this->serverStep($step, StepType::CopyToVolume)?->metaValue('extras')) !== null) {
+        if (! $workersOnly && ($hand = $this->serverStep($step, StepType::CopyToVolume)?->metaValue('extras')) !== null) {
             $old = TransferScript::sitePath($step->source_panel, $step->site);
             $own = array_values(array_filter(HostExtras::schedule($hand['cron'], $this->sitePaths($step->targetServer), '/home/'.TransferScript::loginUser($step->source_panel)), fn (array $job) => $job['site'] === $old));
 
@@ -736,7 +888,7 @@ class StepRunner
         }
 
         if ($jobs !== [] || $processes !== [] || $own !== []) {
-            $step->mergeMeta(['workers_created' => true, 'work_started' => true]);
+            $step->mergeMeta($workersOnly ? ['workers_created' => true] : ['workers_created' => true, 'work_started' => true]);
             $step->save();
         }
 
@@ -997,6 +1149,14 @@ class StepRunner
             throw new StepBlocked('Record the settings'.($step->plan->strategy->usesVolume() ? '' : ' and rehearse the backup').' of every site first. Open: '.$open->map(fn (MigrationStep $open) => $open->site->domain)->unique()->implode(', ').'.');
         }
 
+        // A site that has to stay reachable goes offline here only once its stand-in answers for it.
+        $away = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('source_server_id', $server->id)->where('target_server_id', '!=', $server->id)
+            ->whereIn('type', [StepType::SwitchDns, StepType::EnableSsl])->whereNot('status', StepStatus::Done)->with(['site', 'targetServer'])->get();
+
+        if ($away->isNotEmpty()) {
+            throw new StepBlocked('These sites have to stay reachable and are not answered by their stand-in yet: '.$away->map(fn (MigrationStep $open) => "{$open->site->domain} (on {$open->targetServer->name})")->unique()->implode(', ').'. Finish their steps first.');
+        }
+
         $backup = app(SiteBackup::class);
         $sites = Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get();
 
@@ -1080,7 +1240,14 @@ class StepRunner
 
         $volume = null;
 
-        if ($step->plan->strategy->usesVolume()) {
+        $standIn = $this->standInLeg($step) === 'out';
+
+        if ($standIn) {
+            // On a stand-in the copy lies where a volume would be mounted, laid out the same way.
+            $copy = $step->sibling(StepType::CopyLive);
+            $copied = $copy?->status === StepStatus::Done ? ($copy->metaValue('copied')[$site->domain] ?? null) : null;
+            $volume = ['mount' => VolumeTransfer::MOUNT, 'files' => ($copied ?? throw new StepBlocked("{$site->domain} was not copied to {$step->targetServer->name}."))['files'], 'tables' => 0];
+        } elseif ($step->plan->strategy->usesVolume()) {
             $server = $this->serverStep($step, StepType::CopyToVolume);
             $copied = $server?->metaValue('copied')[$site->domain] ?? throw new StepBlocked("{$site->domain} was not copied to the volume.");
 
@@ -1099,6 +1266,10 @@ class StepRunner
             shared: $this->captureOf($step)?->metaValue('release')['shared'] ?? null,
             forgeRelease: $this->captureOf($step)?->metaValue('release')['forge_release'] ?? null,
         );
+
+        if ($standIn) {
+            return "Restored {$restored['files']} files to {$path} on the stand-in server, from the copy made while the site runs. {$step->sourceServer->name} still answers for the site.";
+        }
 
         // The site lives in Vito from here on; SpinupWP no longer knows it.
         $site->fill(['spinupwp_id' => null, 'vito_id' => $created->metaValue('remote_id')])->save();

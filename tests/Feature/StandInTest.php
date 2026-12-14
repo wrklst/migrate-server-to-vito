@@ -1,0 +1,160 @@
+<?php
+
+use App\Enums\Panel;
+use App\Enums\PlanStrategy;
+use App\Enums\Provider;
+use App\Enums\StepStatus;
+use App\Enums\StepType;
+use App\Models\Connection;
+use App\Models\MigrationStep;
+use App\Models\Server;
+use App\Models\Site;
+use App\Services\LiveCopy;
+use App\Services\PlanBuilder;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Storage;
+
+beforeEach(function () {
+    Storage::fake('local');
+    Connection::for(Provider::Forge)->fill(['credentials' => ['token' => 'f', 'ssh_user' => 'forge']])->save();
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v', 'ssh_user' => 'vito']])->save();
+    Connection::for(Provider::Hetzner)->fill(['credentials' => ['accounts' => [['id' => 'p1', 'name' => 'One', 'token' => 'h1']]]])->save();
+    Connection::for(Provider::Bunny)->fill(['credentials' => ['accounts' => [['id' => 'b1', 'name' => 'Main', 'token' => 'b']]]])->save();
+
+    $this->forge = Server::factory()->create(['name' => 'forge-one', 'panel' => Panel::Forge, 'ip_address' => '203.0.113.1', 'hetzner_id' => 501, 'hetzner_project' => 'p1', 'has_redis' => true]);
+    $this->standIn = Server::factory()->create(['name' => 'stand-in', 'panel' => Panel::Wiped, 'ip_address' => '203.0.113.9', 'hetzner_id' => 509, 'hetzner_project' => 'p1', 'ubuntu_version' => '26.04']);
+    $this->img = Site::factory()->on($this->forge)->create(['domain' => 'img.example', 'site_user' => 'forge', 'forge_id' => 77, 'is_wordpress' => false, 'database_name' => null]);
+    $this->shop = Site::factory()->on($this->forge)->create(['domain' => 'shop.example', 'site_user' => 'forge', 'forge_id' => 78, 'is_wordpress' => false]);
+});
+
+function standInPlan(): void
+{
+    (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([test()->forge]), test()->standIn, ['id' => 3, 'name' => 'Clients'], collect([test()->img]));
+}
+
+function standInStep(StepType $type, string $group): MigrationStep
+{
+    return MigrationStep::query()->where('type', $type)->where('group_title', 'like', "%{$group}%")->orderBy('position')->firstOrFail();
+}
+
+test('a site that has to stay reachable goes to a stand-in before its server is rebuilt and comes back afterwards', function () {
+    standInPlan();
+
+    $groups = MigrationStep::query()->orderBy('position')->get()->groupBy('group_title')->map(fn ($steps) => $steps->map->type->all());
+    $out = MigrationStep::query()->where('group_title', 'img.example: stand in on stand-in')->get();
+    $back = MigrationStep::query()->where('group_title', 'like', 'img.example: restore on forge-one and come back%')->get();
+
+    expect(MigrationStep::query()->orderBy('position')->pluck('round_title')->unique()->values()->all())
+        ->toBe(['Stand in on stand-in for what has to stay reachable on forge-one', 'Rebuild forge-one in place', 'Set up backups in Vito'])
+        // The fresh server becomes a server of Vito first, with the services of the one it stands in for.
+        ->and($groups['Make stand-in a Vito server'])->toBe([StepType::AuthorizeKey, StepType::AddToVito, StepType::WaitVitoReady])
+        ->and(standInStep(StepType::AddToVito, 'Make stand-in')->metaValue('services'))->toContain('memory_database:redis')->toContain('php:php')
+        ->and($groups['img.example: stand in on stand-in'])->toBe([StepType::CopyLive, StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::VerifySite, StepType::SwitchDns, StepType::EnableSsl])
+        ->and($out->pluck('source_server_id')->unique()->all())->toBe([$this->forge->id])
+        ->and($out->pluck('target_server_id')->unique()->all())->toBe([$this->standIn->id])
+        // The site is on the volume and restored like the others; DNS comes back from the stand-in after a look at it.
+        ->and($back->map->type->all())->toBe([StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::SyncBack, StepType::VerifySite, StepType::SwitchDns, StepType::EnableSsl])
+        ->and($back->firstWhere('type', StepType::SwitchDns))->source_server_id->toBe($this->standIn->id)->target_server_id->toBe($this->forge->id)
+        ->and($back->firstWhere('type', StepType::RestoreSite))->source_server_id->toBe($this->forge->id)
+        ->and($groups['shop.example: restore on forge-one'])->not->toContain(StepType::SwitchDns)
+        ->and(MigrationStep::query()->where('type', StepType::CaptureSetup)->count())->toBe(2)
+        // Its home stays its own server.
+        ->and($this->img->refresh()->target_server_id)->toBe($this->forge->id);
+});
+
+test('a stand-in is only planned where it can work', function (Closure $build, string $message) {
+    expect(fn () => $build($this))->toThrow(InvalidArgumentException::class, $message);
+})->with([
+    'without a stand-in server' => [fn ($test) => (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$test->forge]), null, null, collect([$test->img])), 'Name the stand-in server'],
+    'with the server itself' => [fn ($test) => (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$test->forge]), $test->forge, null, collect([$test->img])), 'Name the stand-in server'],
+    'without a volume' => [fn ($test) => (new PlanBuilder)->build(PlanStrategy::Offline, collect([$test->forge]), $test->standIn, null, collect([$test->img])), 'with a volume'],
+    'a parking server without a site for it' => [fn ($test) => (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$test->forge]), $test->standIn, null, collect()), 'needs no server to park sites on'],
+    'a site of another server' => [fn ($test) => (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$test->forge]), $test->standIn, null, collect([Site::factory()->on($test->standIn)->create(['domain' => 'far.example'])])), 'far.example'],
+]);
+
+test('the copy to the stand-in only reads the old server and lays the site out like the volume', function () {
+    $script = (new LiveCopy)->script(collect([$this->img]), collect([$this->img, $this->shop]), $this->standIn, 'forge');
+
+    expect($script)
+        ->toContain('T=vito@203.0.113.9')->toContain('M=/mnt/vito-migrator')
+        // Only the live release travels, into the place the restore reads from.
+        ->toContain('FILTER=(--include="/releases/$LIVE/***" --exclude=\'/releases/*\' --exclude=/current)')
+        ->toContain('push "${FILTER[@]}" "$SRC/" "$T:$M/sites/$domain/files/"')
+        ->toContain('for domain in img.example; do')
+        // The home directory without any site of the server, the browsers of Puppeteer with it.
+        ->toContain('--exclude=/img.example --exclude=/shop.example')->toContain("--include='/.cache/puppeteer/***'")
+        ->toContain('push /usr/local/share/fonts/ "$T:$M/fonts/"')
+        ->toContain('certificate/fullchain.pem')
+        // Nothing on the old server is stopped, changed or removed, but the archive in the home directory.
+        ->not->toContain('artisan')->not->toContain('systemctl')->not->toContain('sudo rm')->not->toContain('--remove-source-files');
+});
+
+test('a site with a database on its server gets no stand-in', function () {
+    standInPlan();
+    $this->standIn->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_status' => 'ready']);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->where('site_id', $this->img->id)->first()
+        ->fill(['status' => StepStatus::Done, 'meta' => ['database' => ['name' => 'img', 'user' => 'img', 'password' => 'x'], 'release' => ['forge_release' => '100']]])->save();
+    Process::fake();
+
+    $this->post(route('steps.run', $step = standInStep(StepType::CopyLive, 'stand in')));
+
+    expect($step->refresh())->status->not->toBe(StepStatus::Done)->output->toContain('keeps its database on forge-one');
+    Process::assertNothingRan();
+});
+
+test('the site is copied while it runs, and a deployment in between is noticed', function () {
+    standInPlan();
+    $this->standIn->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_status' => 'ready']);
+    $capture = MigrationStep::query()->where('type', StepType::CaptureSetup)->where('site_id', $this->img->id)->first();
+    $capture->fill(['status' => StepStatus::Done, 'meta' => ['release' => ['forge_release' => '100', 'shared' => ['.env', 'storage/']]]])->save();
+
+    Process::fake(fn ($process) => Process::result(match (true) {
+        is_string($process->command) && str_contains($process->command, 'ssh -A') => "SITE img.example files=1200 release=101\nCERTIFICATE img.example\nCOPIED\n",
+        default => 'archive',
+    }));
+
+    $this->post(route('steps.run', $step = standInStep(StepType::CopyLive, 'stand in')));
+    expect($step->refresh())->status->not->toBe(StepStatus::Done)->output->toContain('release 101 is live, 100 was recorded');
+
+    $capture->fill(['meta' => ['release' => ['forge_release' => '101', 'shared' => ['.env', 'storage/']]]])->save();
+    $this->post(route('steps.run', $step));
+
+    expect($step->refresh())->status->toBe(StepStatus::Done)->metaValue('copied')->toBe(['img.example' => ['files' => 1200]])
+        ->and($step->output)->toContain('1,200 files of img.example')->toContain('forge-one was only read')->toContain('The certificate of the site came along');
+
+    // The copy runs on the old server as its user, with the key of this machine lent through the agent.
+    Process::assertRan(fn ($process) => is_string($process->command) && str_contains($process->command, 'ssh -A') && str_contains($process->command, 'forge@203.0.113.1') && str_contains((string) $process->input, 'T=vito@203.0.113.9'));
+});
+
+test('the old server is not taken offline before the stand-in answers, and dns to a stand-in leaves the site at home', function () {
+    standInPlan();
+    $this->standIn->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_status' => 'ready']);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->update(['status' => StepStatus::Done]);
+    MigrationStep::query()->where('type', StepType::CreateVolume)->update(['status' => StepStatus::Done]);
+    Process::fake(fn () => Process::result("offline\nHANDED 3\n"));
+
+    $this->post(route('steps.run', $offline = MigrationStep::query()->where('type', StepType::TakeOffline)->first()), ['confirmation' => 'forge-one']);
+    expect($offline->refresh())->status->toBe(StepStatus::Pending)->output->toContain('img.example (on stand-in)');
+    Process::assertNothingRan();
+
+    // DNS only moves after somebody looked at the site on the stand-in.
+    $this->post(route('steps.run', $switch = standInStep(StepType::SwitchDns, 'stand in')));
+    expect($switch->refresh())->status->toBe(StepStatus::Pending)->output->toContain('Finish');
+
+    MigrationStep::query()->where('group_key', $switch->group_key)->where('position', '<', $switch->position)->update(['status' => StepStatus::Done]);
+    standInStep(StepType::CreateSite, 'stand in')->fill(['meta' => ['remote_id' => 90, 'user' => 'imgexample', 'path' => '/home/imgexample/img.example']])->save();
+    Http::fake([
+        'api.bunny.net/dnszone?*' => Http::response(['Items' => [['Id' => 1, 'Domain' => 'img.example', 'Records' => [['Id' => 11, 'Type' => 0, 'Name' => '', 'Value' => '203.0.113.1', 'Ttl' => 1]]]], 'HasMoreItems' => false]),
+        'api.bunny.net/dnszone/*' => Http::response(null, 204),
+    ]);
+
+    $this->post(route('steps.run', $switch));
+
+    expect($switch->refresh())->status->toBe(StepStatus::Done)->output->toContain('A img.example: 203.0.113.1 → 203.0.113.9')->toContain('3 files the site wrote on forge-one')
+        // The site is a guest on the stand-in: for the rebuild it still belongs to its server and to Forge.
+        ->and($this->img->refresh())->current_server_id->toBe($this->forge->id)->forge_id->toBe(77);
+
+    // What the site wrote last is pushed by the old server, added to what the stand-in has, never over it.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, '--ignore-existing') && str_contains((string) $process->input, '/home/forge/img.example/storage/app/ vito@203.0.113.9:/home/imgexample/img.example/storage/app/'));
+});

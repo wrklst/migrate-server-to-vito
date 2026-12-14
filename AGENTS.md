@@ -61,7 +61,8 @@ instead of asking them to click. Every command answers in JSON.
 | `php artisan migrator:inventory [--server=]` | Servers and their sites. |
 | `php artisan migrator:setup [--site=] [--server=] [--kind=] [--all] [--take-on] [--reopen]` | What sites use that the migration does not carry over yet. Open items stop that site or server. |
 | `php artisan migrator:vito-projects` | Vito projects to pick from for a plan. |
-| `php artisan migrator:plan:create <server>... --project= [--strategy=in_place\|rotate\|offline] [--parking=] [--replace]` | Create the plan. Changes nothing remotely. |
+| `php artisan migrator:plan:create <server>... --project= [--strategy=in_place\|rotate\|offline\|offline_volume] [--parking=] [--live=<domain>] [--replace]` | Create the plan. Changes nothing remotely. `--live` with `--parking`: that site stays reachable on a stand-in server while its own is rebuilt. |
+| `php artisan migrator:standin <name> --for=<server> --type=` | Create a temporary Hetzner server next to a server, to stand in for sites of it. Billed until deleted. |
 | `php artisan migrator:plan [--next] [--round=]` | The plan with step IDs; `--next` lists what can be worked on now. |
 | `php artisan migrator:step <id> [--run] [--done] [--reopen] [--confirm=] [--services=]` | Show a step with its commands, run it, or mark it done. |
 | `php artisan migrator:backups <server> [--apply] [--retry-failed] [--native]` | Backups of the sites of a Vito server; `--apply` has every site backed up nightly (files and databases in one archive, taken by the plugin Backup Policies from 0.2.0 on, not by Vito's own backups); `--retry-failed` takes failed ones again. |
@@ -73,6 +74,7 @@ Rules that are not optional:
   unless the user agreed to that exact step on that exact server or site in the current conversation. A general
   "go ahead with the migration" is not that agreement.
 - **`switch_dns` changes live DNS.** Run it only when the user asked for that site to go live on the new server.
+  With a stand-in this holds twice: to the stand-in and back, each only after the site was looked at there.
 - **Do not take setup on by hand (`--take-on`) on your own.** It tells the tool that a person will recreate the setup
   manually. Report the open items and let the user decide, or add support for the setup in `App\Services\SetupAudit`
   and the step that should carry it over.

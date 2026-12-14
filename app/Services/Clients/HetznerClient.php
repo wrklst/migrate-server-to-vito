@@ -162,6 +162,39 @@ class HetznerClient extends ApiClient
     }
 
     /**
+     * Create a server next to the given one: same project, same location, same private networks, the image
+     * rebuilt servers get. For a server that stands in for another while that one is rebuilt.
+     *
+     * @return array<string, mixed> The server as Hetzner describes it.
+     */
+    public function createNextTo(Server $server, string $name, string $type, string $publicKey): array
+    {
+        $existing = $this->server($server);
+
+        $response = $this->forServer($server)->post('servers', [
+            'name' => $name,
+            'server_type' => $type,
+            'image' => $this->image(),
+            'location' => $existing['datacenter']['location']['name'] ?? $existing['location']['name'] ?? null,
+            'ssh_keys' => [$this->sshKeyId($server, $publicKey, 'vito-migrator')],
+            'networks' => array_column($existing['private_net'] ?? [], 'network'),
+            'labels' => ['made-by' => 'vito-migrator', 'stands-in-for' => (string) $server->hetzner_id],
+        ]);
+
+        return $response->json('server') ?? throw new RuntimeException('Hetzner did not create the server: '.($response->json('error.message') ?? "HTTP {$response->status()}").'.');
+    }
+
+    /**
+     * A server by the ID Hetzner gave it, in the project of the given server.
+     *
+     * @return array<string, mixed>
+     */
+    public function serverById(Server $inProjectOf, int $id): array
+    {
+        return $this->forServer($inProjectOf)->get("servers/{$id}")->json('server', []);
+    }
+
+    /**
      * The ID of the given public key in the project of the server, uploading it when it is not there yet.
      */
     public function sshKeyId(Server $server, string $publicKey, string $name): int

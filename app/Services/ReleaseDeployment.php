@@ -272,6 +272,9 @@ class ReleaseDeployment
             // A range written with a hyphen, 8.1 - 8.5, means from the first to the second, both included.
             $constraint = (string) preg_replace_callback('/(\d+(?:\.\d+){0,2})\s+-\s+(\d+)(?:\.(\d+))?(?:\.(\d+))?/', fn (array $range): string => ">={$range[1]} <".(isset($range[4]) ? "={$range[2]}.{$range[3]}.{$range[4]}" : (isset($range[3]) ? "{$range[2]}.".((int) $range[3] + 1) : ((int) $range[2] + 1).'.0')), $constraint);
 
+            // ">= 7" is ">=7": a space after the sign does not start another part.
+            $constraint = (string) preg_replace('/(\^|~|>=|<=|!=|>|<|=)\s+(?=v?\d)/', '$1', $constraint);
+
             // Alternatives are separated by ||, and every part of an alternative has to hold.
             $allowed = collect(preg_split('/\s*\|\|?\s*/', $constraint))->contains(
                 fn (string $alternative) => collect(preg_split('/\s*,\s*|\s+(?=[\^~<>=!\d])/', trim($alternative)))->filter()->every($allows)

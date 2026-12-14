@@ -1164,6 +1164,8 @@ test('packages that do not allow the php version of the new server are named bef
     ['8.1 - 8.5', false],
     ['8.1 - 8.4', true],
     ['7.4 - 8', false],
+    ['>= 7', false],
+    ['>= 7.2, < 8.5', true],
 ]);
 
 test('vito\'s own backups are removed only for sites the plugin has backed up', function () {

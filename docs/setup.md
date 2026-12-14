@@ -36,6 +36,9 @@ states:
 | Background processes and scheduled jobs that belong to no site on the server | Not carried over: they run scripts or software installed on the old machine by hand, or belong to a site that lives on another server |
 | Applications in Docker (Compose projects in the directory of a site) | Carried over with the volume strategy: Docker is installed on the rebuilt server, every named volume is copied from the disk as it is, every image a container was made from travels as a file, and the project is started in the directory of the site on Vito. See "Docker" below |
 | A vhost that passes requests on (`proxy_pass`) | The body of the server block Forge wrote is taken over as it is; domains of the site that answered with it keep doing so |
+| Jobs in the crontab of the `forge` user | Cron jobs in Vito: as root for a job that runs something in the directory of a site (with the directory named where it is now), as `vito` for the others. The configuration of rclone moves to `/home/vito/.config/rclone` |
+| Cache and rate-limit zones in the main `nginx.conf` (`proxy_cache_path`, `fastcgi_cache_path`, `limit_req_zone`, `limit_conn_zone`) | Defined again in `conf.d/zones-from-old-server.conf`; what a cache holds is copied with the volume |
+| Packages somebody installed with apt (read from apt's history, with the user who asked) | Installed again, except what a panel or the migration installs itself. One that cannot be installed is named |
 | Postfix that accepts mail for domains | Installed again with the configuration, lookup tables and delivery programs of the old server; waiting mail is queued again; port 25 is opened as a firewall rule in Vito |
 | Wildcard domains, redirect rules, security rules, PostgreSQL, Node applications, maintenance mode, a PHP vhost that passes some addresses on to another service | Not carried over |
 

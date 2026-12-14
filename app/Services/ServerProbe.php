@@ -20,8 +20,8 @@ class ServerProbe
     private const DATASTORES = '/(^|[\/_-])(postgres|postgresql|pgvector|postgis|timescaledb|mysql|mariadb|percona|redis|valkey|keydb|mongo|mongodb|memcached)([:@_-]|$)/i';
 
     /**
-     * @return array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, proxies: array<string, array{target: string, php: bool}>}|null Null when
-     *                                                                                                                                                  the server did not answer.
+     * @return array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, cron: list<array{expression: string, command: string}>, zones: list<array{line: string, cache: ?string, bytes: int}>, tools: list<string>, proxies: array<string, array{target: string, php: bool}>}|null Null when
+     *                                                                                                                                                                                                                                                                                             the server did not answer.
      */
     public function read(Server $server): ?array
     {
@@ -65,6 +65,19 @@ class ServerProbe
             section PACKAGES
             dpkg-query -W -f='${Package} ${Status}\n' postfix postfix-mta-sts-resolver postfix-pcre postfix-lmdb procmail opendkim 2>/dev/null | grep 'install ok installed' | cut -d' ' -f1
         fi
+        # What the user of the panel has scheduled itself, beside what the panel schedules.
+        section CRON
+        crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true
+        # Zones somebody added to the main configuration of the web server; vhosts that name them do not load without.
+        section ZONES
+        grep -hE '^[[:space:]]*(proxy_cache_path|fastcgi_cache_path|limit_req_zone|limit_conn_zone)[[:space:]]' /etc/nginx/nginx.conf 2>/dev/null || true
+        section CACHES
+        for dir in $(grep -hoE '^[[:space:]]*(proxy|fastcgi)_cache_path[[:space:]]+[^[:space:];]+' /etc/nginx/nginx.conf 2>/dev/null | awk '{print $2}'); do
+            echo "$dir $(du -sb "$dir" 2>/dev/null | cut -f1)"
+        done
+        # Packages somebody installed by hand, as apt noted it with the user who asked.
+        section TOOLS
+        zcat -f /var/log/apt/history.log* 2>/dev/null | awk '/^Commandline:/{line=$0} /^Requested-By:/{print line}' | grep -E ' install ' | grep -v -- '--only-upgrade' || true
         section PROXIES
         for file in /etc/nginx/forge-conf/*/site.conf; do
             [ -f "$file" ] || continue
@@ -77,7 +90,7 @@ class ServerProbe
     }
 
     /**
-     * @return array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, proxies: array<string, array{target: string, php: bool}>}
+     * @return array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, cron: list<array{expression: string, command: string}>, zones: list<array{line: string, cache: ?string, bytes: int}>, tools: list<string>, proxies: array<string, array{target: string, php: bool}>}
      */
     public static function parse(string $output): array
     {
@@ -94,12 +107,87 @@ class ServerProbe
         return [
             'docker' => self::docker($sections),
             'mail' => self::mail($sections),
+            'cron' => self::cron($sections['CRON'] ?? ''),
+            'zones' => self::zones($sections['ZONES'] ?? '', $sections['CACHES'] ?? ''),
+            'tools' => self::tools($sections['TOOLS'] ?? ''),
             'proxies' => collect(explode("\n", $sections['PROXIES'] ?? ''))->filter()->mapWithKeys(function (string $line) {
                 [$id, $target, $php] = array_pad(explode(' ', trim($line), 3), 3, '');
 
                 return [$id => ['target' => $target, 'php' => $php === 'php']];
             })->filter(fn (array $proxy) => $proxy['target'] !== '')->all(),
         ];
+    }
+
+    /**
+     * The lines of a crontab that are jobs: five fields of time and a command.
+     *
+     * @return list<array{expression: string, command: string}>
+     */
+    public static function cron(string $crontab): array
+    {
+        $jobs = [];
+
+        foreach (preg_split('/\R/', $crontab) ?: [] as $line) {
+            if (preg_match('/^\s*((?:[\d*\/,-]+\s+){4}[\d*\/,A-Za-z-]+)\s+(\S.*)$/', $line, $found) === 1) {
+                $jobs[] = ['expression' => (string) preg_replace('/\s+/', ' ', trim($found[1])), 'command' => trim($found[2])];
+            }
+        }
+
+        return $jobs;
+    }
+
+    /**
+     * @return list<array{line: string, cache: ?string, bytes: int}>
+     */
+    private static function zones(string $lines, string $caches): array
+    {
+        $sizes = [];
+
+        foreach (preg_split('/\R/', trim($caches)) ?: [] as $line) {
+            [$path, $bytes] = array_pad(explode(' ', trim($line), 2), 2, '0');
+            $sizes[$path] = (int) $bytes;
+        }
+
+        $zones = [];
+
+        foreach (preg_split('/\R/', trim($lines)) ?: [] as $line) {
+            $line = trim((string) preg_replace('/\s+/', ' ', $line));
+
+            // One directive on one line, nothing else: the line is written into the configuration of the new server.
+            if (preg_match('/^(proxy_cache_path|fastcgi_cache_path|limit_req_zone|limit_conn_zone) [^;{}]+;$/', $line) !== 1) {
+                continue;
+            }
+
+            $cache = preg_match('#^(?:proxy|fastcgi)_cache_path (/[A-Za-z0-9._/-]+) #', $line, $found) === 1 && ! str_contains($found[1], '..') ? $found[1] : null;
+            $zones[] = ['line' => $line, 'cache' => $cache, 'bytes' => $cache === null ? 0 : ($sizes[$cache] ?? 0)];
+        }
+
+        return $zones;
+    }
+
+    /**
+     * Packages somebody installed by hand that are tools: not what a panel or the migration installs itself.
+     *
+     * @return list<string>
+     */
+    private static function tools(string $commands): array
+    {
+        $packages = [];
+
+        foreach (preg_split('/\R/', $commands) ?: [] as $line) {
+            foreach (preg_split('/\s+/', (string) preg_replace('/^.*?\sinstall\s/', '', $line)) ?: [] as $word) {
+                $name = strtolower((string) preg_replace('#[/=].*$#', '', $word));
+
+                if (preg_match('/^[a-z0-9][a-z0-9.+-]+$/', $name) === 1
+                    && preg_match('/^(nginx|php|mysql|mariadb|postgresql|redis|memcached|supervisor|certbot|python3-certbot|docker|containerd|postfix|sendmail|apache2|nodejs|linux-|grub|cloud-|snapd|ufw|fail2ban|debsuryorg|open-vm)/', $name) !== 1) {
+                    $packages[$name] = true;
+                }
+            }
+        }
+
+        ksort($packages);
+
+        return array_keys($packages);
     }
 
     /**

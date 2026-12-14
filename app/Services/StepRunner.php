@@ -709,12 +709,25 @@ class StepRunner
             ]);
         }
 
-        if ($jobs !== [] || $processes !== []) {
+        // Jobs the one user of the old server had scheduled itself that run something in the directory of this site.
+        $own = [];
+
+        if (($hand = $this->serverStep($step, StepType::CopyToVolume)?->metaValue('extras')) !== null) {
+            $old = TransferScript::sitePath($step->source_panel, $step->site);
+            $own = array_values(array_filter(HostExtras::schedule($hand['cron'], $this->sitePaths($step->targetServer), '/home/'.TransferScript::loginUser($step->source_panel)), fn (array $job) => $job['site'] === $old));
+
+            foreach ($own as $job) {
+                $client->createCronJob($step->targetServer, $job['user'], $job['command'], $job['expression']);
+            }
+        }
+
+        if ($jobs !== [] || $processes !== [] || $own !== []) {
             $step->mergeMeta(['workers_created' => true, 'work_started' => true]);
             $step->save();
         }
 
-        return ($jobs ? ' '.count($jobs).' scheduled '.Str::plural('command', count($jobs)).' created as cron jobs.' : '')
+        return ($own ? ' '.count($own).' scheduled '.Str::plural('job', count($own)).' of the old user that '.(count($own) === 1 ? 'runs' : 'run').' in the directory of the site '.(count($own) === 1 ? 'is a cron job' : 'are cron jobs').' of root now: '.collect($own)->map(fn (array $job) => Str::limit($job['command'], 90))->implode('; ').'.' : '')
+            .($jobs ? ' '.count($jobs).' scheduled '.Str::plural('command', count($jobs)).' created as cron jobs.' : '')
             .($processes ? ' '.count($processes).' background '.Str::plural('process', count($processes)).' created as workers.' : '');
     }
 
@@ -1146,6 +1159,8 @@ class StepRunner
             $measured += array_sum(array_column(DockerApps::of($server)['volumes'] ?? [], 'bytes'))
                 + MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->whereIn('site_id', $sites->pluck('id'))->get()
                     ->flatMap(fn (MigrationStep $capture) => $capture->metaValue('docker')['images'] ?? [])->unique('file')->sum('bytes');
+            // And what the caches of the web server hold.
+            $measured += array_sum(array_column(HostExtras::of($server)['zones'], 'bytes'));
             // Room for the sites as they were measured when their settings were recorded, their dumps, the configuration and growth since.
             $gigabytes = max(10, (int) ceil(max($measured, (int) $server->disk_used / 2) * 1.3 / 1024 ** 3) + 3);
 
@@ -1305,6 +1320,21 @@ class StepRunner
             $lines[] = 'Docker: '.count($docker['volumes']).' volumes ('.number_format(array_sum(array_column($progress['volumes'], 'files'))).' files) and '.$images->count().' images ('.bytes($images->sum('bytes')).').';
         }
 
+        $extras = HostExtras::of($server);
+
+        foreach (HostExtras::caches($extras['zones']) as $index => $cache) {
+            $copied = $progress['caches'][$index] ?? null;
+
+            // A cache directory that is not there has nothing to bring along; one that is has to arrive whole.
+            if ($copied !== null && $copied['files'] < $copied['source']) {
+                throw new RuntimeException("The volume holds {$copied['files']} files of the cache {$cache}, the disk of the server {$copied['source']}.");
+            }
+
+            if ($copied !== null) {
+                $lines[] = "Web server: the cache {$cache} with ".number_format($copied['files']).' files.';
+            }
+        }
+
         $mail = InboundMail::of($server);
 
         if ($mail !== null) {
@@ -1315,7 +1345,7 @@ class StepRunner
         $lines[] = ConfigBackup::verify($server);
 
         // Kept with the step: the rebuilt server is restored from this, whatever the inventory says by then.
-        $step->mergeMeta(['copy' => 'done', 'copied' => $progress['sites'], 'docker' => $docker, 'mail' => $mail]);
+        $step->mergeMeta(['copy' => 'done', 'copied' => $progress['sites'], 'docker' => $docker, 'mail' => $mail, 'extras' => $extras]);
         $step->save();
 
         // A server that accepts mail would accept it again once its own system runs, and lose it with the rebuild.
@@ -1375,6 +1405,25 @@ class StepRunner
 
         if ($step->source_panel === Panel::Forge) {
             $extras = [...$extras, ...app(VolumeTransfer::class)->restoreHome($server, $this->sitePaths($server))];
+        }
+
+        // Tools, zones of the web server with their caches, and the jobs of the old user that belong to no site.
+        if (($hand = $copy?->metaValue('extras')) !== null) {
+            $extras = [...$extras, ...app(HostExtras::class)->restore($server, $hand)];
+            $jobs = array_values(array_filter(HostExtras::schedule($hand['cron'], $this->sitePaths($server), '/home/'.TransferScript::loginUser($step->source_panel)), fn (array $job) => $job['site'] === null));
+
+            if ($jobs !== [] && ! $step->metaValue('user_cron')) {
+                foreach ($jobs as $job) {
+                    VitoClient::make()->createCronJob($server, $job['user'], $job['command'], $job['expression']);
+                }
+
+                $step->mergeMeta(['user_cron' => true]);
+                $step->save();
+            }
+
+            if ($jobs !== []) {
+                $extras[] = count($jobs).' scheduled '.Str::plural('job', count($jobs)).' of the old user '.(count($jobs) === 1 ? 'is a cron job' : 'are cron jobs').' in Vito now, run as '.$jobs[0]['user'].': '.collect($jobs)->map(fn (array $job) => Str::limit($job['command'], 90))->implode('; ').'.';
+            }
         }
 
         return implode("\n", ['The volume is mounted on the rebuilt server at '.VolumeTransfer::MOUNT.', read-only and for root only.', ...$extras]);

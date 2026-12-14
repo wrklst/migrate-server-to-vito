@@ -28,7 +28,7 @@ pest()->extend(TestCase::class)
         {
             public function read(Server $server): ?array
             {
-                return ['docker' => null, 'mail' => null, 'proxies' => []];
+                return ['docker' => null, 'mail' => null, 'cron' => [], 'zones' => [], 'tools' => [], 'proxies' => []];
             }
         });
     })

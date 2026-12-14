@@ -6,6 +6,7 @@ use App\Enums\SetupSupport;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
+use Illuminate\Support\Str;
 
 /**
  * Records everything a site or server is set up with on its old panel, and whether the migration
@@ -49,6 +50,9 @@ class SetupAudit
         'docker_app' => ['label' => 'Application in Docker', 'outcome' => 'The Compose project comes back in the directory of the site on Vito and is started there once its volumes and images are in place. Its containers stop before the copy and do not start by themselves on the old server again.'],
         'reverse_proxy' => ['label' => 'Vhost passes requests on', 'outcome' => 'A vhost that hands every request to an application does the same on Vito, with the rules the old vhost had for it (headers, rewrites of responses, redirects). A vhost that runs PHP and passes only some addresses on is not carried over yet.'],
         'inbound_mail' => ['label' => 'Mail server that accepts mail', 'outcome' => 'Postfix is installed on the rebuilt server with the configuration, the lookup tables and the delivery programs of the old one, mail that was still waiting is taken along, and port 25 is opened in the firewall through Vito.'],
+        'user_cron' => ['label' => 'Scheduled jobs of the panel user', 'outcome' => 'What the one user of the old server had in its own crontab becomes cron jobs in Vito: jobs that run something in the directory of a site as root, with the directory named where it is now, the others as the user that manages the server. They start when the volume is attached, or with the last step of their site.'],
+        'web_server_zones' => ['label' => 'Caches and limits of the web server', 'outcome' => 'Cache and rate-limit zones that were added to the main configuration of the web server are defined on the new server again, so vhosts that use them load. What a cache holds is copied with the volume, so the first visitors do not wait for everything to be made again.'],
+        'tools' => ['label' => 'Packages installed by hand', 'outcome' => 'Packages somebody installed with apt on the old server, such as command line tools that scripts and scheduled jobs call, are installed on the rebuilt server again.'],
         'inspected' => ['label' => 'Looked at over SSH', 'outcome' => 'What runs on the server beside what its panel manages was read from the server itself.'],
         'unreadable' => ['label' => 'Could not be inspected', 'outcome' => 'Part of the setup could not be read from the old panel, so it is unknown whether something would be lost.'],
     ];
@@ -296,7 +300,7 @@ class SetupAudit
      * What the server itself told about software its panel does not manage. A server that does not answer keeps
      * what it told before; one that never answered is not known well enough to be wiped.
      *
-     * @param  array{docker: array<string, mixed>|null, mail: array<string, mixed>|null, proxies: array<string, array{target: string, php: bool}>}|null  $host
+     * @param  array<string, mixed>|null  $host
      * @return list<array{key: string, support: SetupSupport, detail: ?string, data: ?array<string, mixed>}>
      */
     private function host(Server $server, ?array $host): array
@@ -304,7 +308,9 @@ class SetupAudit
         if ($host === null) {
             $kept = SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['inspected', 'docker', 'inbound_mail'])->get();
 
-            return $kept->isEmpty()
+            $kept = $kept->merge(SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['user_cron', 'web_server_zones', 'tools'])->get());
+
+            return $kept->where('key', 'inspected')->isEmpty()
                 ? [$this->item('unreadable', SetupSupport::Unsupported, 'The server did not answer over SSH, so it is unknown whether Docker, a mail server or other software runs on it beside what Forge manages.')]
                 : $kept->map(fn (SetupItem $item) => $this->item($item->key, $item->support, $item->detail, $item->data))->all();
         }
@@ -318,6 +324,18 @@ class SetupAudit
                 .count($docker['images']).' images ('.bytes(array_sum(array_column($docker['images'], 'bytes'))).").\nDocker {$docker['version']}, Compose {$docker['compose']}.";
 
             $items[] = $this->item('docker', $obstacles === [] ? SetupSupport::Automatic : SetupSupport::Unsupported, trim($summary."\n".implode("\n", $obstacles)), $docker);
+        }
+
+        if (($host['cron'] ?? []) !== []) {
+            $items[] = $this->item('user_cron', SetupSupport::Automatic, collect($host['cron'])->map(fn (array $job) => "{$job['expression']}  ".Str::limit($job['command'], 160))->implode("\n"), ['jobs' => $host['cron']]);
+        }
+
+        if (($host['zones'] ?? []) !== []) {
+            $items[] = $this->item('web_server_zones', SetupSupport::Automatic, collect($host['zones'])->map(fn (array $zone) => Str::limit($zone['line'], 140).($zone['cache'] ? ' ('.bytes($zone['bytes']).' in the cache)' : ''))->implode("\n"), ['zones' => $host['zones']]);
+        }
+
+        if (($host['tools'] ?? []) !== []) {
+            $items[] = $this->item('tools', SetupSupport::Automatic, implode(', ', $host['tools']), ['packages' => $host['tools']]);
         }
 
         if (($mail = $host['mail']) !== null) {

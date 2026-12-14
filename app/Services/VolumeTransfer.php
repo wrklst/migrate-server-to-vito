@@ -207,8 +207,9 @@ class VolumeTransfer
      *
      * @param  Collection<int, Site>  $sites
      */
-    public function forgeCopyScript(Collection $sites, int $volumeId, string $user, ?array $docker = null, ?array $mail = null): string
+    public function forgeCopyScript(Collection $sites, int $volumeId, string $user, ?array $docker = null, ?array $mail = null, array $zones = []): string
     {
+        $cacheCopy = HostExtras::copyCommands($zones);
         $dockerCopy = DockerApps::copyCommands($docker, $user);
         $mailCopy = InboundMail::copyCommands($mail);
         $device = self::device($volumeId);
@@ -266,6 +267,7 @@ class VolumeTransfer
 
         {$dockerCopy}
         {$mailCopy}
+        {$cacheCopy}
 
         # The whole configuration stays on the volume, and what the migration needs of it goes into an archive.
         rsync -aH --numeric-ids --delete /mnt/old/etc/ /mnt/volume/etc/ || fail "copying /etc"
@@ -321,7 +323,7 @@ class VolumeTransfer
     public function startCopy(Server $server, Collection $sites, int $volumeId): void
     {
         $script = $server->panel === Panel::Forge
-            ? $this->forgeCopyScript($sites, $volumeId, TransferScript::loginUser(Panel::Forge), DockerApps::of($server), InboundMail::of($server))
+            ? $this->forgeCopyScript($sites, $volumeId, TransferScript::loginUser(Panel::Forge), DockerApps::of($server), InboundMail::of($server), HostExtras::of($server)['zones'])
             : $this->copyScript($sites, $volumeId);
 
         Process::timeout(120)->input($script)->run(
@@ -332,7 +334,7 @@ class VolumeTransfer
     /**
      * How the copy in the rescue system is doing.
      *
-     * @return array{state: string, log: string, sites: array<string, array{files: int, source: int, dump: int}>, volumes: array<string, array{files: int, source: int}>, images: array<string, int>, mail: ?int}
+     * @return array{state: string, log: string, sites: array<string, array{files: int, source: int, dump: int}>, volumes: array<string, array{files: int, source: int}>, images: array<string, int>, mail: ?int, caches: array<int, array{files: int, source: int}>}
      */
     public function copyState(Server $server): array
     {
@@ -345,6 +347,7 @@ class VolumeTransfer
         preg_match_all('/^VOLUME (\S+) files=(\d+) source=(\d+)/m', $log, $volumes, PREG_SET_ORDER);
         preg_match_all('/^IMAGE (\S+) bytes=(\d+)/m', $log, $images, PREG_SET_ORDER);
         preg_match('/^MAIL waiting=(\d+)/m', $log, $mail);
+        preg_match_all('/^CACHE (\d+) files=(\d+) source=(\d+)/m', $log, $caches, PREG_SET_ORDER);
 
         return [
             'state' => trim($state),
@@ -353,6 +356,7 @@ class VolumeTransfer
             'volumes' => collect($volumes)->mapWithKeys(fn (array $volume) => [$volume[1] => ['files' => (int) $volume[2], 'source' => (int) $volume[3]]])->all(),
             'images' => collect($images)->mapWithKeys(fn (array $image) => [$image[1] => (int) $image[2]])->all(),
             'mail' => isset($mail[1]) ? (int) $mail[1] : null,
+            'caches' => collect($caches)->mapWithKeys(fn (array $cache) => [(int) $cache[1] => ['files' => (int) $cache[2], 'source' => (int) $cache[3]]])->all(),
         ];
     }
 

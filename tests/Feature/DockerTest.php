@@ -14,6 +14,7 @@ use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
 use App\Services\DockerApps;
+use App\Services\HostExtras;
 use App\Services\InboundMail;
 use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
@@ -553,5 +554,77 @@ test('databases in containers are dumped into the directory of their project, wh
 
         return $code === 0 && str_contains($script, 'cat > /usr/local/bin/vito-docker-dumps')
             && str_contains($script, 'file="$dir/.dumps/$name.sql.gz"') && str_contains($script, 'chown -R --reference="$dir" "$dir/.dumps"');
+    });
+});
+
+test('what somebody set up by hand is read from the server: jobs of the panel user, zones of the web server, tools', function () {
+    $read = ServerProbe::parse(implode("\n", [
+        '---DOCKER---', '---MAIL---',
+        '---CRON---', '0 2 * * 0 /usr/bin/rclone copy a:x b:y --config /home/forge/.config/rclone/rclone.conf', '*/5 * * * * /home/forge/desk.example/router/probe.sh >/dev/null 2>&1', 'MAILTO=nobody', '@reboot /bin/true',
+        '---ZONES---', "\tproxy_cache_path /var/cache/nginx/pictures levels=1:2 keys_zone=pictures:200m max_size=50g inactive=30d use_temp_path=off;", '    limit_req_zone $binary_remote_addr zone=api:10m rate=5r/s;', '    proxy_cache_path /x; } server { listen 1',
+        '---CACHES---', '/var/cache/nginx/pictures 31425033954',
+        '---TOOLS---',
+        'Commandline: apt install rclone',
+        'Commandline: apt install -o Dpkg::Options::=--force-confold nginx',
+        'Commandline: apt-get -y -q install jq sqlite3=3.45 php8.4-cli docker-ce',
+        '---PROXIES---', '---END---',
+    ]));
+
+    expect($read['cron'])->toBe([
+        ['expression' => '0 2 * * 0', 'command' => '/usr/bin/rclone copy a:x b:y --config /home/forge/.config/rclone/rclone.conf'],
+        ['expression' => '*/5 * * * *', 'command' => '/home/forge/desk.example/router/probe.sh >/dev/null 2>&1'],
+    ])
+        // Only whole single directives are taken; they are written into the configuration of the new server.
+        ->and(array_column($read['zones'], 'line'))->toBe([
+            'proxy_cache_path /var/cache/nginx/pictures levels=1:2 keys_zone=pictures:200m max_size=50g inactive=30d use_temp_path=off;',
+            'limit_req_zone $binary_remote_addr zone=api:10m rate=5r/s;',
+        ])
+        ->and($read['zones'][0])->cache->toBe('/var/cache/nginx/pictures')->bytes->toBe(31425033954)
+        // What a panel or the migration installs itself is not a tool somebody added.
+        ->and($read['tools'])->toBe(['jq', 'rclone', 'sqlite3']);
+});
+
+test('jobs of the old user become cron jobs: as root for what runs in a site, with every path where it is now', function () {
+    $jobs = HostExtras::schedule([
+        ['expression' => '0 2 * * 0', 'command' => '/usr/bin/rclone copy a:x b:y --config /home/forge/.config/rclone/rclone.conf'],
+        ['expression' => '*/5 * * * *', 'command' => '/home/forge/desk.example/router/probe.sh >/dev/null 2>&1'],
+        ['expression' => '0 4 * * *', 'command' => '/home/forge/cleanup.sh /home/forge/desk.example-staging'],
+    ], ['/home/forge/desk.example' => '/home/deskexample/desk.example'], '/home/forge');
+
+    expect($jobs)->toBe([
+        ['expression' => '0 2 * * 0', 'command' => '/usr/bin/rclone copy a:x b:y --config /home/vito/.config/rclone/rclone.conf', 'user' => 'vito', 'site' => null],
+        ['expression' => '*/5 * * * *', 'command' => '/home/deskexample/desk.example/router/probe.sh >/dev/null 2>&1', 'user' => 'root', 'site' => '/home/forge/desk.example'],
+        // Another directory whose name only starts like the site is not the site.
+        ['expression' => '0 4 * * *', 'command' => '/home/vito/from-old-server/cleanup.sh /home/vito/from-old-server/desk.example-staging', 'user' => 'vito', 'site' => null],
+    ]);
+});
+
+test('zones, caches and tools come back on the rebuilt server, and a cache travels with the volume', function () {
+    $vito = Server::factory()->create(['name' => 'forge-one', 'panel' => Panel::Vito]);
+    $extras = ['cron' => [], 'tools' => ['rclone', 'bad;name'], 'zones' => [['line' => 'proxy_cache_path /var/cache/nginx/pictures levels=1:2 keys_zone=pictures:200m;', 'cache' => '/var/cache/nginx/pictures', 'bytes' => 5]]];
+
+    expect(HostExtras::copyCommands($extras['zones']))->toContain("rsync -aH --numeric-ids --delete '/mnt/old/var/cache/nginx/pictures'/ /mnt/volume/nginx-cache/0/")
+        ->and(HostExtras::copyCommands([]))->toBe('');
+
+    Process::fake(fn () => Process::result("TOOL rclone installed\nRCLONE\nCACHE /var/cache/nginx/pictures files=120000\nZONES ok"));
+
+    expect(app(HostExtras::class)->restore($vito, $extras))->toBe([
+        'Tools of the old server are installed: rclone.',
+        'rclone: the configuration of the old user is in /home/vito/.config/rclone, for that user only.',
+        'Web server: 1 cache and limit zone of the old main configuration is defined again.',
+        'Web server: the cache /var/cache/nginx/pictures holds what it held, 120,000 files.',
+    ]);
+
+    Process::assertRan(function ($process) {
+        $script = (string) $process->input;
+        $file = tempnam(sys_get_temp_dir(), 'extras');
+        file_put_contents($file, $script);
+        exec('bash -n '.escapeshellarg($file).' 2>&1', $output, $code);
+        unlink($file);
+
+        return $code === 0 && str_contains($script, 'for package in rclone; do') && ! str_contains($script, 'bad;name')
+            && str_contains($script, "cache 0 '/var/cache/nginx/pictures'")
+            && str_contains($script, "cat > /etc/nginx/conf.d/zones-from-old-server.conf <<'ZONES'")
+            && str_contains($script, 'rm -f /etc/nginx/conf.d/zones-from-old-server.conf; echo "ZONES refused"');
     });
 });

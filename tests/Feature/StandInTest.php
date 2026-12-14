@@ -10,6 +10,7 @@ use App\Models\MigrationPlan;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
+use App\Services\AwsCli;
 use App\Services\ForgeScripts;
 use App\Services\LiveCopy;
 use App\Services\PlanBuilder;
@@ -244,4 +245,22 @@ test('the cache of the web server in the directory of a site stays out of its ba
     // Inside the site, where it is on Vito; a cache elsewhere on the server is no part of the site anyway.
     expect(VitoBackups::cacheDirectories($this->img))->toBe(['.deploy/shared/storage/nginx/cache'])
         ->and(VitoBackups::cacheDirectories($this->shop))->toBe([]);
+});
+
+test('the aws cli is only installed from an archive amazon signed', function () {
+    $fetch = AwsCli::fetchVerified();
+
+    // Archive and signature over HTTPS, the key of the AWS CLI team from this code, and the fingerprint of the signer.
+    expect($fetch)->toContain('awscli-exe-linux-$(uname -m).zip" -o aws.zip')->toContain('.zip.sig" -o aws.zip.sig')
+        ->toContain("'-----BEGIN PGP PUBLIC KEY BLOCK-----'")->toContain('VALIDSIG FB5DB77FD5C118B80511ADA8A6310ACC4672475C ')
+        ->not->toContain('unzip')->not->toContain('aws/install');
+
+    $vito = Server::factory()->create(['name' => 'rebuilt', 'panel' => Panel::Vito, 'ip_address' => '203.0.113.7']);
+    $install = new ReflectionMethod(VitoBackups::class, 'installStorageTool');
+
+    Process::fake(fn () => Process::result("unsigned\n"));
+    expect($install->invoke(app(VitoBackups::class), $vito, ['provider' => 's3']))->toStartWith('! The AWS CLI was not installed')->toContain('signature');
+
+    // Unpacking and the installer of root come only after the check, inside its "then".
+    Process::assertRan(fn ($process) => preg_match('/VALIDSIG [0-9A-F]{40} "; then\s+unzip -q aws\.zip\s+sudo \.\/aws\/install/', (string) $process->input) === 1);
 });

@@ -161,15 +161,20 @@ class VitoBackups
             return null;
         }
 
-        $script = <<<'BASH'
+        // Its installer runs as root, so the archive is only unpacked when Amazon signed it.
+        $verified = AwsCli::fetchVerified();
+        $script = <<<BASH
         set -e
         if command -v aws >/dev/null 2>&1; then echo present; exit 0; fi
-        D=$(mktemp -d)
-        cd "$D"
-        curl -fsS "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o aws.zip
-        unzip -q aws.zip
-        sudo ./aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update >/dev/null
-        cd / && rm -rf "$D"
+        D=\$(mktemp -d)
+        cd "\$D"
+        if {$verified}; then
+            unzip -q aws.zip
+            sudo ./aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update >/dev/null
+        else
+            echo unsigned
+        fi
+        cd / && rm -rf "\$D"
         command -v aws >/dev/null 2>&1 && echo installed
         BASH;
 
@@ -181,6 +186,7 @@ class VitoBackups
         return match (true) {
             str_contains($output, 'installed') => 'The AWS CLI was installed on the server for the uploads, before the first backup starts.',
             str_contains($output, 'present') => null,
+            str_contains($output, 'unsigned') => '! The AWS CLI was not installed: its download could not be fetched or does not carry the signature of the AWS CLI team. No backup can be uploaded until it is there.',
             default => '! The AWS CLI could not be installed on the server beforehand. Backups that start together may fail on a new server; take them again with --retry-failed.',
         };
     }

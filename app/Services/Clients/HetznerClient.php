@@ -5,6 +5,8 @@ namespace App\Services\Clients;
 use App\Enums\Provider;
 use App\Models\Server;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
+use InvalidArgumentException;
 use RuntimeException;
 
 class HetznerClient extends ApiClient
@@ -167,21 +169,24 @@ class HetznerClient extends ApiClient
      *
      * @return array<string, mixed> The server as Hetzner describes it.
      */
-    public function createNextTo(Server $server, string $name, string $type, string $publicKey): array
+    public function createNextTo(Server $server, string $name, string $type, string $publicKey, ?string $location = null): array
     {
         $existing = $this->server($server);
 
-        $response = $this->forServer($server)->post('servers', [
-            'name' => $name,
-            'server_type' => $type,
-            'image' => $this->image(),
-            'location' => $existing['datacenter']['location']['name'] ?? $existing['location']['name'] ?? null,
-            'ssh_keys' => [$this->sshKeyId($server, $publicKey, 'vito-migrator')],
-            'networks' => array_column($existing['private_net'] ?? [], 'network'),
-            'labels' => ['made-by' => 'vito-migrator', 'stands-in-for' => (string) $server->hetzner_id],
-        ]);
-
-        return $response->json('server') ?? throw new RuntimeException('Hetzner did not create the server: '.($response->json('error.message') ?? "HTTP {$response->status()}").'.');
+        // A refusal, such as "no machine of this type free here", is an answer, not a failure of the connection.
+        try {
+            return $this->forServer($server)->post('servers', [
+                'name' => $name,
+                'server_type' => $type,
+                'image' => $this->image(),
+                'location' => $location ?? $existing['datacenter']['location']['name'] ?? $existing['location']['name'] ?? null,
+                'ssh_keys' => [$this->sshKeyId($server, $publicKey, 'vito-migrator')],
+                'networks' => array_column($existing['private_net'] ?? [], 'network'),
+                'labels' => ['made-by' => 'vito-migrator', 'stands-in-for' => (string) $server->hetzner_id],
+            ])->json('server');
+        } catch (RequestException $exception) {
+            throw new InvalidArgumentException('Hetzner did not create the server: '.($exception->response->json('error.message') ?? "HTTP {$exception->response->status()}").'. Another type or, with --location, another location of the same network zone may be free.');
+        }
     }
 
     /**

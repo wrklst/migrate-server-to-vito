@@ -12,7 +12,8 @@ use InvalidArgumentException;
 #[Signature('migrator:standin
     {name : The name of the stand-in server}
     {--for= : The server it stands in for: it is created in the same Hetzner project and location, in the same private networks}
-    {--type= : The Hetzner server type, such as cx33. It is billed by the hour until it is deleted}')]
+    {--type= : The Hetzner server type, such as cx33. It is billed by the hour until it is deleted}
+    {--location= : Another location than that of the server, such as fsn1; private networks reach across the locations of their zone}')]
 #[Description('Create a temporary Hetzner server that answers for sites while their own server is rebuilt')]
 class StandInCommand extends MigratorCommand
 {
@@ -41,7 +42,7 @@ class StandInCommand extends MigratorCommand
             ?? throw new InvalidArgumentException('This machine has no public SSH key in ~/.ssh.');
 
         // Hetzner gives the address at once, and the private one a moment later; asking again only reads.
-        $data = $known !== null ? $client->serverById($for, (int) $known->hetzner_id) : $client->createNextTo($for, $name, $type, (string) file_get_contents($key));
+        $data = $known !== null ? $client->serverById($for, (int) $known->hetzner_id) : $client->createNextTo($for, $name, $type, (string) file_get_contents($key), $this->option('location') ?: null);
         $address = $data['public_net']['ipv4']['ip'] ?? throw new InvalidArgumentException('Hetzner gave the server no IPv4 address.');
 
         $server = Server::query()->updateOrCreate(['name' => $name], [
@@ -56,7 +57,7 @@ class StandInCommand extends MigratorCommand
             'database_server' => $for->database_server,
             'has_redis' => $for->has_redis,
             'size' => $data['server_type']['name'] ?? $type,
-            'region' => $data['datacenter']['location']['name'] ?? null,
+            'region' => $data['datacenter']['location']['name'] ?? $data['location']['name'] ?? null,
         ]);
 
         return [

@@ -6,12 +6,14 @@ use App\Enums\Provider;
 use App\Enums\StepStatus;
 use App\Enums\StepType;
 use App\Models\Connection;
+use App\Models\MigrationPlan;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
 use App\Services\ForgeScripts;
 use App\Services\LiveCopy;
 use App\Services\PlanBuilder;
+use App\Services\VitoBackups;
 use App\Services\VitoSiteSetup;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
@@ -229,4 +231,17 @@ test('a deploy script that names the site from the home directory names it where
         // What is not the directory of this site stays as it is.
         ->toContain('cp ~/other.example/file ~/.npmrc.bak')
         ->not->toContain('~/img.example');
+});
+
+test('the cache of the web server in the directory of a site stays out of its backup', function () {
+    MigrationStep::query()->create(['migration_plan_id' => MigrationPlan::query()->create(['strategy' => PlanStrategy::OfflineVolume])->id, 'position' => 1, 'round' => 1, 'round_title' => 'r', 'group_key' => 'g1', 'group_title' => 'g',
+        'type' => StepType::CaptureSetup, 'status' => StepStatus::Done, 'site_id' => $this->img->id, 'source_server_id' => $this->forge->id, 'target_server_id' => $this->forge->id, 'source_panel' => Panel::Forge, 'target_panel' => Panel::Forge,
+        'meta' => ['release' => ['forge_release' => '100'], 'probe' => ['zones' => [
+            ['line' => 'fastcgi_cache_path /home/forge/img.example/storage/nginx/cache keys_zone=a:1m;', 'cache' => '/home/forge/img.example/storage/nginx/cache', 'bytes' => 1],
+            ['line' => 'proxy_cache_path /var/cache/nginx/other keys_zone=b:1m;', 'cache' => '/var/cache/nginx/other', 'bytes' => 1],
+        ]]]]);
+
+    // Inside the site, where it is on Vito; a cache elsewhere on the server is no part of the site anyway.
+    expect(VitoBackups::cacheDirectories($this->img))->toBe(['.deploy/shared/storage/nginx/cache'])
+        ->and(VitoBackups::cacheDirectories($this->shop))->toBe([]);
 });

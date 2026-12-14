@@ -60,15 +60,38 @@ class VitoBackups
             $result = $client->planSiteBackup($server, (int) $remote['id'], array_filter([
                 'storage' => $storage['id'],
                 'databases' => $database === null ? null : [$database],
+                'excludes' => $site === null ? null : (self::cacheDirectories($site) ?: null),
                 'run' => $had === null ? true : null,
                 ...self::POLICY,
             ], fn (mixed $value) => $value !== null));
+
+            if ($site !== null && ($left = self::cacheDirectories($site)) !== []) {
+                $lines[] = "{$remote['domain']}: the cache of the web server is not part of the backup (".implode(', ', $left).'); it fills again by itself.';
+            }
 
             $lines[] = "{$remote['domain']}: ".($had === null ? 'is backed up every night from now on, the first backup is in line' : 'was backed up already')
                 .'. Files and '.($database === null ? 'the database the plugin finds' : "the database {$database}").' in one archive. Keeps '.($result['plan']['keeps'] ?? '?').'.';
         }
 
         return [...$lines, "Storage provider: #{$storage['id']} ".($storage['profile'] ?? $storage['provider'] ?? '').'. The sites of a server are backed up one after the other, every night from 01:00 (Vito\'s timezone).'];
+    }
+
+    /**
+     * The caches of the web server that lie in the directory of a site, as paths inside it. They are large, change
+     * with every request and can be made again, so they stay out of the nightly backup.
+     *
+     * @return list<string>
+     */
+    public static function cacheDirectories(Site $site): array
+    {
+        $capture = MigrationStep::query()->where('type', StepType::CaptureSetup)->where('site_id', $site->id)->latest('id')->first();
+        $old = TransferScript::sitePath(Panel::Forge, $site).'/';
+        $prefix = $capture?->metaValue('release') !== null ? ReleaseDeployment::DIRECTORY.'/shared/' : '';
+
+        return collect($capture?->metaValue('probe')['zones'] ?? [])->pluck('cache')
+            ->filter(fn (?string $cache) => $cache !== null && str_starts_with($cache, $old))
+            ->map(fn (string $cache) => $prefix.trim(substr($cache, strlen($old)), '/'))
+            ->unique()->values()->all();
     }
 
     /**

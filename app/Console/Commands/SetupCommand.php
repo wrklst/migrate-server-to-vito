@@ -15,7 +15,8 @@ use InvalidArgumentException;
     {--kind= : Only this kind of setup, such as page_cache}
     {--all : Include what is carried over, not only what is not}
     {--take-on : Take the selected open items on by hand, so they no longer stop the migration}
-    {--reopen : Let the selected items stop the migration again}')]
+    {--reopen : Let the selected items stop the migration again}
+    {--omit=* : With --site: leave locations of its vhost that hold this text out of the vhost on Vito, as no longer needed. An empty value takes every such decision back}')]
 #[Description('What sites and servers are set up with, and what the migration does not carry over yet')]
 class SetupCommand extends MigratorCommand
 {
@@ -34,6 +35,19 @@ class SetupCommand extends MigratorCommand
             $changed = (clone $query)->where('support', SetupSupport::Unsupported)
                 ->when($this->option('take-on'), fn ($query) => $query->whereNull('acknowledged_at'), fn ($query) => $query->whereNotNull('acknowledged_at'))
                 ->update(['acknowledged_at' => $this->option('take-on') ? now() : null]);
+        }
+
+        // A location of a vhost that is no longer needed is a decision of a person; the tool only carries it out.
+        if ($this->option('omit') !== []) {
+            if (! $this->option('site')) {
+                throw new InvalidArgumentException('Say with --site whose vhost the locations are left out of.');
+            }
+
+            $vhost = SetupItem::query()->where('site_id', $this->site($this->option('site'))->id)->where('key', 'custom_vhost')->first()
+                ?? throw new InvalidArgumentException('The vhost of this site has no rules of its own that could be left out.');
+            $omit = array_values(array_filter(array_map('trim', $this->option('omit')), fn (string $text) => $text !== ''));
+            $vhost->fill(['data' => [...($vhost->data ?? []), 'omit' => $omit], 'detail' => trim(explode("\n", (string) $vhost->detail)[0].($omit ? "\nLeft out, no longer needed: locations that name ".implode(', ', $omit).'.' : ''))])->save();
+            $changed = ($changed ?? 0) + 1;
         }
 
         $items = $query->with(['site', 'server'])

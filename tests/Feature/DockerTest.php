@@ -604,7 +604,8 @@ test('zones, caches and tools come back on the rebuilt server, and a cache trave
     $extras = ['cron' => [], 'tools' => ['rclone', 'bad;name'], 'zones' => [['line' => 'proxy_cache_path /var/cache/nginx/pictures levels=1:2 keys_zone=pictures:200m;', 'cache' => '/var/cache/nginx/pictures', 'bytes' => 5]]];
 
     expect(HostExtras::copyCommands($extras['zones']))->toContain("rsync -aH --numeric-ids --delete '/mnt/old/var/cache/nginx/pictures'/ /mnt/volume/nginx-cache/0/")
-        ->and(HostExtras::copyCommands([]))->toBe('');
+        // Fonts installed by hand are looked for on every server; they belong to no package.
+        ->and(HostExtras::copyCommands([]))->toContain('rsync -aH --numeric-ids --delete /mnt/old/usr/local/share/fonts/ /mnt/volume/fonts/')->not->toContain('nginx-cache');
 
     Process::fake(fn () => Process::result("TOOL rclone installed\nRCLONE\nCACHE /var/cache/nginx/pictures files=120000\nZONES ok"));
 
@@ -627,4 +628,118 @@ test('zones, caches and tools come back on the rebuilt server, and a cache trave
             && str_contains($script, "cat > /etc/nginx/conf.d/zones-from-old-server.conf <<'ZONES'")
             && str_contains($script, 'rm -f /etc/nginx/conf.d/zones-from-old-server.conf; echo "ZONES refused"');
     });
+});
+
+test('a php vhost with rules of its own is taken over, pointed at the pool of the site, without what is no longer needed', function () {
+    Storage::fake('local');
+    $forge = Server::factory()->create(['name' => 'forge-one', 'panel' => Panel::Forge]);
+    $render = Site::factory()->on($forge)->create(['domain' => 'render.example', 'site_user' => 'forge', 'forge_id' => 77, 'public_folder' => '/public']);
+
+    $path = ConfigBackup::path($forge);
+    $source = dirname($path).'/source-'.$forge->id;
+    $files = [
+        'etc/nginx/sites-available/render.example' => "server {\n    listen 443 ssl;\n    include forge-conf/77/site.conf;\n}\n",
+        'etc/nginx/forge-conf/77/site.conf' => <<<'NGX'
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_dhparam /etc/nginx/dhparams.pem;
+        client_max_body_size 100M;
+        index index.html index.htm index.php;
+        include forge-conf/77/server/*;
+
+        location /downloads {
+            alias /home/forge/render.example/storage/app/downloads;
+            add_header Content-Disposition 'attachment';
+        }
+
+        location / {
+            try_files $uri $uri/ /index.php?$query_string;
+        }
+
+        set $no_cache 1;
+        if ($request_uri ~ ^/pictures/) {
+            set $no_cache 0;
+        }
+
+        location ~ ^/gone/(?<id>[^=]+)$ {
+            proxy_cache gone_cache;
+            if ($arg_filename != "") { set $inline "inline; filename=\"$arg_filename\""; }
+            proxy_pass https://gone.example$uri;
+        }
+
+        location ~ \.php$ {
+            fastcgi_cache pictures;
+            fastcgi_cache_bypass $no_cache;
+            fastcgi_split_path_info ^(.+\.php)(/.+)$;
+            fastcgi_pass unix:/var/run/php/php8.4-fpm.sock;
+            fastcgi_index index.php;
+            include fastcgi_params;
+            include forge_fastcgi_defaults;
+        }
+
+        location ~ /\.(?!well-known).* {
+            deny all;
+        }
+        NGX,
+    ];
+
+    foreach ($files as $name => $content) {
+        File::ensureDirectoryExists(dirname("{$source}/{$name}"));
+        File::put("{$source}/{$name}", $content);
+    }
+
+    exec('tar -czf '.escapeshellarg($path).' -C '.escapeshellarg($source).' .');
+
+    $custom = ConfigBackup::custom($forge, $render, '/run/php/php8.5-fpm-renderexample.sock', [
+        '/home/forge/render.example/current' => '/home/renderexample/render.example/.deploy/current',
+        '/home/forge/render.example/' => '/home/renderexample/render.example/.deploy/shared/',
+    ], ['gone.example']);
+
+    expect($custom['omitted'])->toBe(['~ ^/gone/(?<id>[^=]+)$'])
+        ->and($custom['body'])
+        // The location that is no longer needed is gone as a whole, braces inside it included; the others stay.
+        ->not->toContain('gone.example')->not->toContain('gone_cache')->not->toContain('$inline')
+        ->toContain("location /downloads {\n    alias /home/renderexample/render.example/.deploy/shared/storage/app/downloads;")
+        ->toContain("if (\$request_uri ~ ^/pictures/) {\n    set \$no_cache 0;\n}")
+        ->toContain('fastcgi_cache pictures;')
+        // PHP at the pool of the site, and what Forge's own files said is said here.
+        ->toContain('fastcgi_pass unix:/run/php/php8.5-fpm-renderexample.sock;')
+        ->toContain('fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;')->toContain('fastcgi_buffers 32 32k;')
+        ->not->toContain('forge_fastcgi_defaults')->not->toContain('forge-conf')->not->toContain('ssl_dhparam')->not->toContain('php8.4-fpm.sock')
+        ->and(substr_count($custom['body'], 'location '))->toBe(3);
+
+    // Nothing is left out unless somebody said so.
+    expect(ConfigBackup::custom($forge, $render, '/run/php/x.sock', [])['body'])->toContain('proxy_pass https://gone.example$uri;');
+});
+
+test('which vhosts hold rules of their own is told from their bodies, and what was decided about a location stays', function () {
+    $default = "index index.html index.htm index.php;\ncharset utf-8;\nlocation / {\n    try_files \$uri \$uri/ /index.php?\$query_string;\n}\nlocation = /favicon.ico { access_log off; log_not_found off; }\nerror_page 404 /index.php;\nlocation ~ \\.php\$ {\n    fastcgi_pass unix:/var/run/php/php8.4-fpm.sock;\n}\nlocation ~ /\\.(?!well-known).* {\n    deny all;\n}\n";
+    $read = ServerProbe::parse(implode("\n", [
+        '---DOCKER---', '---MAIL---',
+        '---SERVICES---', 'memcached',
+        '---SNAPS---', 'bare', 'chromium', 'core24', 'cups', 'gnome-46-2404', 'snapd',
+        '---NPM---', 'npm 10.9.4', 'corepack 0.34.0', 'puppeteer 24.39.1', 'pm2 6.0.14', 'evil;name 1',
+        '---APPARMOR---', 'puppeteer-chrome',
+        '---FONTS---', '1472 622000000',
+        '---BROWSERS---', '388475605',
+        '---VHOSTS---', '77 '.base64_encode($default), '78 '.base64_encode($default."location /downloads {\n    add_header Content-Disposition 'attachment';\n}\n"), '79 '.base64_encode(str_replace('fastcgi_pass', "fastcgi_cache pictures;\n    fastcgi_pass", $default)),
+        '---PROXIES---', '---END---',
+    ]));
+
+    expect($read['software'])->toBe(['memcached' => true, 'snaps' => ['chromium'], 'npm' => ['puppeteer' => '24.39.1', 'pm2' => '6.0.14'], 'apparmor' => ['puppeteer-chrome'], 'browsers' => 388475605, 'fonts' => ['files' => 1472, 'bytes' => 622000000]])
+        ->and(collect($read['vhosts'])->map->custom->all())->toBe([77 => false, 78 => true, 79 => true])
+        ->and($read['vhosts'][78]['locations'])->toBe(['/downloads']);
+
+    $forge = Server::factory()->create(['name' => 'forge-one', 'panel' => Panel::Forge]);
+    $site = Site::factory()->on($forge)->create(['domain' => 'render.example', 'site_user' => 'forge', 'forge_id' => 78, 'is_wordpress' => false, 'database_name' => null]);
+    $extras = ['processes' => [], 'redirects' => [], 'security' => [], 'jobs' => [], 'host' => $read];
+    (new SetupAudit)->forgeSite($site, [], $extras);
+    (new SetupAudit)->forgeServer($forge, [], ['processes' => [], 'jobs' => [], 'host' => $read]);
+
+    $this->artisan('migrator:setup', ['--site' => 'render.example', '--omit' => ['gone.example']])->assertSuccessful();
+    (new SetupAudit)->forgeSite($site, [], $extras);
+
+    expect(SetupItem::query()->where('site_id', $site->id)->firstWhere('key', 'custom_vhost'))
+        ->support->toBe(SetupSupport::Automatic)->data->toBe(['locations' => ['/downloads'], 'omit' => ['gone.example']])
+        ->and(SetupItem::query()->whereNull('site_id')->where('server_id', $forge->id)->firstWhere('key', 'software')->detail)
+        ->toContain('memcached')->toContain('Snaps: chromium')->toContain('puppeteer 24.39.1')->toContain('puppeteer-chrome')->toContain('Fonts installed by hand: 1472 files');
 });

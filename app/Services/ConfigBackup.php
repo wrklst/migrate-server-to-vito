@@ -205,7 +205,7 @@ class ConfigBackup
      *
      * @return array{body: string, served: list<string>}|null Null when the backup has no such file for the site.
      */
-    public static function proxied(Server $server, Site $site): ?array
+    public static function proxied(Server $server, Site $site, bool $proxyOnly = true): ?array
     {
         $path = self::path($server);
 
@@ -219,7 +219,7 @@ class ConfigBackup
         $file = $included($read("sites-available/{$site->domain}"));
         $body = $file === null ? '' : $read($file);
 
-        if (trim($body) === '' || ! str_contains($body, 'proxy_pass')) {
+        if (trim($body) === '' || ($proxyOnly && ! str_contains($body, 'proxy_pass'))) {
             return null;
         }
 
@@ -235,6 +235,88 @@ class ConfigBackup
             'body' => trim($body),
             'served' => array_values(array_filter($site->additional_domains ?? [], fn (string $alias) => $included($read("sites-available/{$alias}")) === $file)),
         ];
+    }
+
+    /**
+     * The same for a PHP site whose vhost holds rules somebody wrote: caches, locations of its own, rewrites. The
+     * body is taken over and made to fit the new server: PHP goes to the pool of the site, what Forge's own include
+     * set is said outright, paths name where things are now, and locations that are no longer needed are left out.
+     *
+     * @param  array<string, string>  $paths  Old path => new path, the longest first.
+     * @param  list<string>  $omit  A location that holds one of these strings is left out.
+     * @return array{body: string, served: list<string>, omitted: list<string>}|null
+     */
+    public static function custom(Server $server, Site $site, string $socket, array $paths, array $omit = []): ?array
+    {
+        $vhost = self::proxied($server, $site, proxyOnly: false);
+
+        if ($vhost === null) {
+            return null;
+        }
+
+        [$body, $omitted] = self::withoutLocations($vhost['body'], $omit);
+
+        $forgeDefaults = preg_match('/^[ \t]*include\s+forge_fastcgi_defaults;/m', $body) === 1;
+        $body = (string) preg_replace('/^[ \t]*include\s+forge_fastcgi_defaults;[ \t]*\n?/m', '', $body);
+        $body = (string) preg_replace('/fastcgi_pass\s+unix:[^;]+;/', "fastcgi_pass unix:{$socket};", $body);
+
+        // Forge's fastcgi_params names the script; the one of a stock web server does not.
+        if (! str_contains($body, 'SCRIPT_FILENAME')) {
+            $said = '    fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;'."\n".'    fastcgi_param DOCUMENT_ROOT $realpath_root;'
+                .($forgeDefaults ? "\n".'    fastcgi_buffers 32 32k;'."\n".'    fastcgi_buffer_size 64k;' : '');
+            $body = (string) preg_replace('/^([ \t]*)include\s+fastcgi_params;[ \t]*$/m', '$0'."\n".$said, $body);
+        }
+
+        // The directory index is taken out of a vhost that only passes requests on; a PHP site needs it.
+        $body = "index index.html index.htm index.php;\ncharset utf-8;\n".preg_replace('/^[ \t]*charset\s[^;]*;[ \t]*\n?/m', '', $body);
+
+        return ['body' => trim(str_replace(array_keys($paths), array_values($paths), $body)), 'served' => $vhost['served'], 'omitted' => $omitted];
+    }
+
+    /**
+     * Take the location blocks out of a body that hold one of the given strings.
+     *
+     * @param  list<string>  $needles
+     * @return array{0: string, 1: list<string>} The body, and the locations that were left out.
+     */
+    public static function withoutLocations(string $body, array $needles): array
+    {
+        $needles = array_values(array_filter($needles, fn (string $needle) => trim($needle) !== ''));
+        $omitted = [];
+        $offset = 0;
+
+        while ($needles !== [] && preg_match('/^[ \t]*location\s+([^{]+?)\s*\{/m', $body, $found, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $found[0][1];
+            $depth = 0;
+            $end = null;
+
+            for ($i = $start + strlen($found[0][0]) - 1, $length = strlen($body); $i < $length; $i++) {
+                $depth += $body[$i] === '{' ? 1 : ($body[$i] === '}' ? -1 : 0);
+
+                if ($depth === 0) {
+                    $end = $i + 1;
+                    break;
+                }
+            }
+
+            if ($end === null) {
+                break;
+            }
+
+            $block = substr($body, $start, $end - $start);
+
+            if (collect($needles)->contains(fn (string $needle) => str_contains($block, $needle))) {
+                $omitted[] = trim($found[1][0]);
+                // The comment that stood right above the location said what it was for, and goes with it.
+                $before = (string) preg_replace('/(^[ \t]*#[^\n]*\n)+\z/m', '', substr($body, 0, $start));
+                $body = $before.ltrim(substr($body, $end), "\n");
+                $offset = strlen($before);
+            } else {
+                $offset = $end;
+            }
+        }
+
+        return [$body, $omitted];
     }
 
     /**

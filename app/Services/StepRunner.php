@@ -945,6 +945,18 @@ class StepRunner
             $lines[] = "The vhost passes requests on to {$proxy}; the vhost on Vito does the same, with the rules of the old one.";
         }
 
+        if (($custom = SetupItem::query()->where('site_id', $site->id)->where('key', 'custom_vhost')->value('data')) !== null) {
+            if ($probe === null) {
+                throw new RuntimeException("The settings {$site->domain} runs with could not be read on {$server->name}.");
+            }
+
+            // Recorded with the settings the site runs with, which is what its vhost on Vito is written from.
+            $probe = [...$probe, 'custom_vhost' => true, 'omit' => $custom['omit'] ?? [], 'zones' => HostExtras::siteZones(HostExtras::of($server)['zones'], TransferScript::sitePath(Panel::Forge, $site))];
+            $step->mergeMeta(['probe' => $probe]);
+            $lines[] = 'The vhost holds rules of its own ('.(implode(', ', $custom['locations'] ?? []) ?: 'no own locations').'); they are taken over, with PHP at the pool of the site on Vito.'
+                .(($custom['omit'] ?? []) ? ' Left out as no longer needed: locations that name '.implode(', ', $custom['omit']).'.' : '');
+        }
+
         $lines[] = 'Settings in Forge: '.($items->map(fn (SetupItem $item) => SetupAudit::CATALOG[$item->key]['label'] ?? $item->key)->implode(', ') ?: 'nothing beyond the defaults').'.';
         $lines[] = $probe
             ? 'PHP as it runs: '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes, ".count($probe['modules']).' extensions.'
@@ -1181,7 +1193,8 @@ class StepRunner
                 + MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->whereIn('site_id', $sites->pluck('id'))->get()
                     ->flatMap(fn (MigrationStep $capture) => $capture->metaValue('docker')['images'] ?? [])->unique('file')->sum('bytes');
             // And what the caches of the web server hold.
-            $measured += array_sum(array_column(HostExtras::of($server)['zones'], 'bytes'));
+            $measured += array_sum(array_column(HostExtras::serverZones(HostExtras::of($server)['zones']), 'bytes'))
+                + (HostExtras::of($server)['software']['fonts']['bytes'] ?? 0) + (HostExtras::of($server)['software']['browsers'] ?? 0);
             // Room for the sites as they were measured when their settings were recorded, their dumps, the configuration and growth since.
             $gigabytes = max(10, (int) ceil(max($measured, (int) $server->disk_used / 2) * 1.3 / 1024 ** 3) + 3);
 
@@ -1356,6 +1369,17 @@ class StepRunner
             }
         }
 
+        // Fonts installed by hand belong to no package: what is not on the volume is gone with the old disk.
+        if (($extras['software']['fonts']['files'] ?? 0) > 0) {
+            $fonts = $progress['fonts'] ?? null;
+
+            if ($fonts === null || $fonts['files'] < $fonts['source'] || $fonts['files'] === 0) {
+                throw new RuntimeException('The fonts in /usr/local/share/fonts ('.$extras['software']['fonts']['files'].' files when the server was read) are not complete on the volume'.($fonts ? ": {$fonts['files']} of {$fonts['source']}." : '.'));
+            }
+
+            $lines[] = 'Fonts installed by hand: '.number_format($fonts['files']).' files.';
+        }
+
         $mail = InboundMail::of($server);
 
         if ($mail !== null) {
@@ -1430,7 +1454,7 @@ class StepRunner
 
         // Tools, zones of the web server with their caches, and the jobs of the old user that belong to no site.
         if (($hand = $copy?->metaValue('extras')) !== null) {
-            $extras = [...$extras, ...app(HostExtras::class)->restore($server, $hand)];
+            $extras = [...$extras, ...app(HostExtras::class)->restore($server, $hand, '/home/'.TransferScript::loginUser($step->source_panel))];
             $jobs = array_values(array_filter(HostExtras::schedule($hand['cron'], $this->sitePaths($server), '/home/'.TransferScript::loginUser($step->source_panel)), fn (array $job) => $job['site'] === null));
 
             if ($jobs !== [] && ! $step->metaValue('user_cron')) {

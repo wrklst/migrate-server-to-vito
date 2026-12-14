@@ -53,6 +53,8 @@ class SetupAudit
         'user_cron' => ['label' => 'Scheduled jobs of the panel user', 'outcome' => 'What the one user of the old server had in its own crontab becomes cron jobs in Vito: jobs that run something in the directory of a site as root, with the directory named where it is now, the others as the user that manages the server. They start when the volume is attached, or with the last step of their site.'],
         'web_server_zones' => ['label' => 'Caches and limits of the web server', 'outcome' => 'Cache and rate-limit zones that were added to the main configuration of the web server are defined on the new server again, so vhosts that use them load. What a cache holds is copied with the volume, so the first visitors do not wait for everything to be made again.'],
         'tools' => ['label' => 'Packages installed by hand', 'outcome' => 'Packages somebody installed with apt on the old server, such as command line tools that scripts and scheduled jobs call, are installed on the rebuilt server again.'],
+        'custom_vhost' => ['label' => 'Vhost with rules of its own', 'outcome' => 'What somebody wrote into the vhost of the site beyond what the panel writes (caches, own locations, rewrites, limits) is taken over as it is; only PHP is pointed at the pool of the site on Vito, and paths name where the site is now. Locations that are marked as no longer needed are left out.'],
+        'software' => ['label' => 'Other software on the server', 'outcome' => 'A cache server (memcached), snaps, packages of npm that were installed for everybody, AppArmor profiles that belong to no package, fonts that were put in /usr/local/share/fonts, and the browsers Puppeteer downloaded are put on the rebuilt server again. Browsers move from the home directory of the old user to /opt/puppeteer, and what named the old place names the new one.'],
         'inspected' => ['label' => 'Looked at over SSH', 'outcome' => 'What runs on the server beside what its panel manages was read from the server itself.'],
         'unreadable' => ['label' => 'Could not be inspected', 'outcome' => 'Part of the setup could not be read from the old panel, so it is unknown whether something would be lost.'],
     ];
@@ -230,7 +232,7 @@ class SetupAudit
 
         // What the server itself told. Where it did not answer this time, what it told before stays.
         if (array_key_exists('host', $extras) && $extras['host'] === null) {
-            foreach (SetupItem::query()->where('site_id', $site->id)->whereIn('key', ['docker_app', 'reverse_proxy'])->get() as $kept) {
+            foreach (SetupItem::query()->where('site_id', $site->id)->whereIn('key', ['docker_app', 'reverse_proxy', 'custom_vhost'])->get() as $kept) {
                 $items[] = $this->item($kept->key, $kept->support, $kept->detail, $kept->data);
             }
         } elseif (($host = $extras['host'] ?? null) !== null) {
@@ -243,7 +245,16 @@ class SetupAudit
                     ]);
             }
 
-            if (($proxy = $host['proxies'][(string) $site->forge_id] ?? null) !== null) {
+            $vhost = $host['vhosts'][(string) $site->forge_id] ?? null;
+
+            if (($vhost['custom'] ?? false) && ($vhost['php'] ?? false)) {
+                // What was decided about single locations stays when the server is read again.
+                $omit = SetupItem::query()->where('site_id', $site->id)->where('key', 'custom_vhost')->value('data')['omit'] ?? [];
+                $items[] = $this->item('custom_vhost', SetupSupport::Automatic, trim('Own locations: '.(implode(', ', $vhost['locations']) ?: 'none').'.'
+                    .($omit ? "\nLeft out, no longer needed: locations that name ".implode(', ', $omit).'.' : '')), ['locations' => $vhost['locations'], 'omit' => $omit]);
+            }
+
+            if (($proxy = $host['proxies'][(string) $site->forge_id] ?? null) !== null && ! (($vhost['custom'] ?? false) && $proxy['php'])) {
                 // A vhost that hands everything to an application is taken over as it is. One that runs PHP and
                 // passes only some addresses on is written for PHP on Vito, without those addresses.
                 $items[] = $proxy['php']
@@ -308,7 +319,7 @@ class SetupAudit
         if ($host === null) {
             $kept = SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['inspected', 'docker', 'inbound_mail'])->get();
 
-            $kept = $kept->merge(SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['user_cron', 'web_server_zones', 'tools'])->get());
+            $kept = $kept->merge(SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['user_cron', 'web_server_zones', 'tools', 'software'])->get());
 
             return $kept->where('key', 'inspected')->isEmpty()
                 ? [$this->item('unreadable', SetupSupport::Unsupported, 'The server did not answer over SSH, so it is unknown whether Docker, a mail server or other software runs on it beside what Forge manages.')]
@@ -336,6 +347,19 @@ class SetupAudit
 
         if (($host['tools'] ?? []) !== []) {
             $items[] = $this->item('tools', SetupSupport::Automatic, implode(', ', $host['tools']), ['packages' => $host['tools']]);
+        }
+
+        $software = $host['software'] ?? null;
+
+        if ($software !== null && ($software['memcached'] || $software['snaps'] !== [] || $software['npm'] !== [] || $software['apparmor'] !== [] || $software['browsers'] > 0 || ($software['fonts']['files'] ?? 0) > 0)) {
+            $items[] = $this->item('software', SetupSupport::Automatic, implode("\n", array_filter([
+                $software['memcached'] ? 'memcached' : null,
+                $software['snaps'] ? 'Snaps: '.implode(', ', $software['snaps']) : null,
+                $software['npm'] ? 'npm, for everybody: '.collect($software['npm'])->map(fn (string $version, string $name) => trim("{$name} {$version}"))->implode(', ') : null,
+                $software['apparmor'] ? 'AppArmor profiles: '.implode(', ', $software['apparmor']) : null,
+                $software['browsers'] > 0 ? 'Browsers of Puppeteer: '.bytes($software['browsers']) : null,
+                ($software['fonts']['files'] ?? 0) > 0 ? "Fonts installed by hand: {$software['fonts']['files']} files, ".bytes($software['fonts']['bytes']).', in /usr/local/share/fonts' : null,
+            ])), $software);
         }
 
         if (($mail = $host['mail']) !== null) {

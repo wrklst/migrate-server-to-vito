@@ -39,8 +39,12 @@ states:
 | Jobs in the crontab of the `forge` user | Cron jobs in Vito: as root for a job that runs something in the directory of a site (with the directory named where it is now), as `vito` for the others. The configuration of rclone moves to `/home/vito/.config/rclone` |
 | Cache and rate-limit zones in the main `nginx.conf` (`proxy_cache_path`, `fastcgi_cache_path`, `limit_req_zone`, `limit_conn_zone`) | Defined again in `conf.d/zones-from-old-server.conf`; what a cache holds is copied with the volume |
 | Packages somebody installed with apt (read from apt's history, with the user who asked) | Installed again, except what a panel or the migration installs itself. One that cannot be installed is named |
+| A PHP vhost with rules of its own (caches, own locations, rewrites, limits, addresses passed on to another service) | The body of the server block is taken over; PHP is pointed at the pool of the site on Vito, and paths name where the site is now. A cache zone Forge kept in `forge-conf/<id>/before/` whose cache lies in the directory of the site is defined again in `conf.d/zones-<domain>.conf`, the cache itself travels with the site. A location that is no longer needed is left out when a person says so: `migrator:setup --site=<domain> --omit=<text the location holds>` |
+| memcached, snaps, packages of npm installed for everybody, AppArmor profiles that belong to no package | Put in place again; memcached listens on this server only |
+| Fonts in `/usr/local/share/fonts` | Copied with the volume and made known to fontconfig; a server is not wiped before they are on the volume. The licence of `ttf-mscorefonts-installer` is confirmed again, so its fonts are fetched |
+| Browsers Puppeteer downloaded into the home directory of `forge` | Moved to `/opt/puppeteer`, where every site user can run them; an `.env` and an AppArmor profile that named the old place name the new one |
 | Postfix that accepts mail for domains | Installed again with the configuration, lookup tables and delivery programs of the old server; waiting mail is queued again; port 25 is opened as a firewall rule in Vito |
-| Wildcard domains, redirect rules, security rules, PostgreSQL, Node applications, maintenance mode, a PHP vhost that passes some addresses on to another service | Not carried over |
+| Wildcard domains, redirect rules, security rules, PostgreSQL, Node applications, maintenance mode | Not carried over |
 
 ### Docker
 

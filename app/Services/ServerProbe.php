@@ -70,14 +70,35 @@ class ServerProbe
         crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true
         # Zones somebody added to the main configuration of the web server; vhosts that name them do not load without.
         section ZONES
-        grep -hE '^[[:space:]]*(proxy_cache_path|fastcgi_cache_path|limit_req_zone|limit_conn_zone)[[:space:]]' /etc/nginx/nginx.conf 2>/dev/null || true
+        grep -hE '^[[:space:]]*(proxy_cache_path|fastcgi_cache_path|limit_req_zone|limit_conn_zone)[[:space:]]' /etc/nginx/nginx.conf /etc/nginx/forge-conf/*/before/*.conf 2>/dev/null || true
         section CACHES
-        for dir in $(grep -hoE '^[[:space:]]*(proxy|fastcgi)_cache_path[[:space:]]+[^[:space:];]+' /etc/nginx/nginx.conf 2>/dev/null | awk '{print $2}'); do
+        for dir in $(grep -hoE '^[[:space:]]*(proxy|fastcgi)_cache_path[[:space:]]+[^[:space:];]+' /etc/nginx/nginx.conf /etc/nginx/forge-conf/*/before/*.conf 2>/dev/null | awk '{print $2}'); do
             echo "$dir $(du -sb "$dir" 2>/dev/null | cut -f1)"
         done
         # Packages somebody installed by hand, as apt noted it with the user who asked.
         section TOOLS
         zcat -f /var/log/apt/history.log* 2>/dev/null | awk '/^Commandline:/{line=$0} /^Requested-By:/{print line}' | grep -E ' install ' | grep -v -- '--only-upgrade' || true
+        # Other software somebody put on the server: a cache server, snaps, packages of npm for everybody, and
+        # AppArmor profiles that belong to no package.
+        section SERVICES
+        systemctl is-active --quiet memcached 2>/dev/null && echo memcached
+        section SNAPS
+        snap list 2>/dev/null | awk 'NR > 1 {print $1}' || true
+        section NPM
+        if command -v npm >/dev/null 2>&1; then ls -1 "$(npm root -g 2>/dev/null)" 2>/dev/null | while read -r name; do
+            version=$(grep -m1 -oE '"version": *"[^"]+"' "$(npm root -g)/$name/package.json" 2>/dev/null | cut -d'"' -f4); echo "$name $version"; done; fi
+        section APPARMOR
+        for file in /etc/apparmor.d/*; do [ -f "$file" ] && ! dpkg -S "$file" >/dev/null 2>&1 && basename "$file"; done 2>/dev/null || true
+        # Fonts somebody put on the server for all: documents are rendered with them.
+        section FONTS
+        [ -d /usr/local/share/fonts ] && echo "$(find /usr/local/share/fonts -type f 2>/dev/null | wc -l) $(du -sb /usr/local/share/fonts 2>/dev/null | cut -f1)"
+        section BROWSERS
+        [ -d "$HOME/.cache/puppeteer" ] && du -sb "$HOME/.cache/puppeteer" 2>/dev/null | cut -f1
+        # The body of every vhost, to tell the ones somebody wrote rules into from those of the panel.
+        section VHOSTS
+        for file in /etc/nginx/forge-conf/*/site.conf; do
+            [ -f "$file" ] && echo "$(basename "$(dirname "$file")") $(base64 -w0 "$file" 2>/dev/null)"
+        done
         section PROXIES
         for file in /etc/nginx/forge-conf/*/site.conf; do
             [ -f "$file" ] || continue
@@ -110,6 +131,8 @@ class ServerProbe
             'cron' => self::cron($sections['CRON'] ?? ''),
             'zones' => self::zones($sections['ZONES'] ?? '', $sections['CACHES'] ?? ''),
             'tools' => self::tools($sections['TOOLS'] ?? ''),
+            'software' => self::software($sections),
+            'vhosts' => self::vhosts($sections['VHOSTS'] ?? ''),
             'proxies' => collect(explode("\n", $sections['PROXIES'] ?? ''))->filter()->mapWithKeys(function (string $line) {
                 [$id, $target, $php] = array_pad(explode(' ', trim($line), 3), 3, '');
 
@@ -163,6 +186,66 @@ class ServerProbe
         }
 
         return $zones;
+    }
+
+    /**
+     * @param  array<string, string>  $sections
+     * @return array{memcached: bool, snaps: list<string>, npm: array<string, string>, apparmor: list<string>, browsers: int, fonts: array{files: int, bytes: int}}
+     */
+    private static function software(array $sections): array
+    {
+        $lines = fn (string $name): array => array_values(array_filter(array_map('trim', preg_split('/\R/', $sections[$name] ?? '') ?: [])));
+        $npm = [];
+
+        foreach ($lines('NPM') as $line) {
+            [$name, $version] = array_pad(explode(' ', $line, 2), 2, '');
+
+            // npm and corepack come with Node.js itself.
+            if (preg_match('/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/', $name) === 1 && ! in_array($name, ['npm', 'corepack'], true) && preg_match('/^[0-9A-Za-z.+-]*$/', $version) === 1) {
+                $npm[$name] = $version;
+            }
+        }
+
+        return [
+            'memcached' => in_array('memcached', $lines('SERVICES'), true),
+            // What snapd brings itself and what other snaps pull in is not something somebody chose.
+            'snaps' => array_values(array_filter($lines('SNAPS'), fn (string $snap) => preg_match('/^[a-z0-9][a-z0-9-]*$/', $snap) === 1
+                && preg_match('/^(snapd|bare|core\d*|gnome-|gtk-common-themes|mesa-|cups$|kf\d|lxd$)/', $snap) !== 1)),
+            'npm' => $npm,
+            'apparmor' => array_values(array_filter($lines('APPARMOR'), fn (string $file) => preg_match('/^[A-Za-z0-9._-]+$/', $file) === 1)),
+            'browsers' => (int) ($lines('BROWSERS')[0] ?? 0),
+            'fonts' => ['files' => (int) (explode(' ', $lines('FONTS')[0] ?? '0 0')[0] ?? 0), 'bytes' => (int) (explode(' ', $lines('FONTS')[0] ?? '0 0')[1] ?? 0)],
+        ];
+    }
+
+    /**
+     * Which vhosts hold rules somebody wrote: anything beyond what Forge writes for a PHP site.
+     *
+     * @return array<string, array{custom: bool, php: bool, locations: list<string>}>
+     */
+    private static function vhosts(string $section): array
+    {
+        $vhosts = [];
+
+        foreach (preg_split('/\R/', trim($section)) ?: [] as $line) {
+            [$id, $encoded] = array_pad(explode(' ', trim($line), 2), 2, '');
+            $body = (string) preg_replace('/^\s*#.*$/m', '', (string) base64_decode($encoded, true));
+
+            if ($id === '' || trim($body) === '') {
+                continue;
+            }
+
+            preg_match_all('/^\s*location\s+([^{]+?)\s*\{/m', $body, $locations);
+            $own = array_values(array_filter(array_map('trim', $locations[1]), fn (string $location) => ! in_array($location, ['/', '= /favicon.ico', '= /favicon.svg', '= /robots.txt', '~ \.php$', '~ /\.(?!well-known).*'], true)));
+
+            $vhosts[$id] = [
+                'custom' => $own !== [] || preg_match('/^\s*(fastcgi_cache|proxy_|rewrite|return|alias|limit_req|limit_conn|auth_basic|set\s|if\s*\(|sub_filter|merge_slashes|try_files(?!\s+\$uri\s+\$uri\/\s+\/index\.php\?\$query_string;))/m', $body) === 1,
+                'php' => str_contains($body, 'fastcgi_pass'),
+                'locations' => $own,
+            ];
+        }
+
+        return $vhosts;
     }
 
     /**

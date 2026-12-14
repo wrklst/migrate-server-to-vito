@@ -263,7 +263,7 @@ class VolumeTransfer
 
         # What else the user of the sites had: keys, scripts, the configuration of tools. Not the sites again.
         mkdir -p /mnt/volume/home
-        rsync -aH --numeric-ids --delete {$excludes} --exclude=/.vito-migrator --exclude=/.cache --exclude=/.npm --exclude=/.composer/cache "\$HOME_DIR/" /mnt/volume/home/ || fail "copying the home directory"
+        rsync -aH --numeric-ids --delete {$excludes} --exclude=/.vito-migrator --include=/.cache/ --include='/.cache/puppeteer/***' --exclude='/.cache/*' --exclude=/.npm --exclude=/.composer/cache "\$HOME_DIR/" /mnt/volume/home/ || fail "copying the home directory"
 
         {$dockerCopy}
         {$mailCopy}
@@ -348,6 +348,7 @@ class VolumeTransfer
         preg_match_all('/^IMAGE (\S+) bytes=(\d+)/m', $log, $images, PREG_SET_ORDER);
         preg_match('/^MAIL waiting=(\d+)/m', $log, $mail);
         preg_match_all('/^CACHE (\d+) files=(\d+) source=(\d+)/m', $log, $caches, PREG_SET_ORDER);
+        preg_match('/^FONTS files=(\d+) source=(\d+)/m', $log, $fonts);
 
         return [
             'state' => trim($state),
@@ -357,6 +358,7 @@ class VolumeTransfer
             'images' => collect($images)->mapWithKeys(fn (array $image) => [$image[1] => (int) $image[2]])->all(),
             'mail' => isset($mail[1]) ? (int) $mail[1] : null,
             'caches' => collect($caches)->mapWithKeys(fn (array $cache) => [(int) $cache[1] => ['files' => (int) $cache[2], 'source' => (int) $cache[3]]])->all(),
+            'fonts' => $fonts ? ['files' => (int) $fonts[1], 'source' => (int) $fonts[2]] : null,
         ];
     }
 

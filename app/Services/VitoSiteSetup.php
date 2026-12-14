@@ -81,6 +81,41 @@ class VitoSiteSetup
             $lines[] = '! '.implode(', ', $elsewhere).' '.(count($elsewhere) === 1 ? 'leads' : 'lead').' to another server of the inventory, so the certificate does not cover '.(count($elsewhere) === 1 ? 'it' : 'them').'. The site still answers under '.(count($elsewhere) === 1 ? 'that name' : 'those names').' here.';
         }
 
+        // A PHP site whose vhost holds rules somebody wrote keeps them.
+        if ($probe['custom_vhost'] ?? false) {
+            $old = TransferScript::sitePath($source->panel === Panel::Vito ? Panel::Forge : $source->panel, $site);
+            $base = (string) preg_replace('#/'.preg_quote(ReleaseDeployment::DIRECTORY, '#').'/current$#', '', $path);
+            $released = $base !== $path;
+            $paths = $released ? ["{$old}/current" => $path, "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$path}/"];
+            $custom = ConfigBackup::custom($source, $site, "/run/php/php{$php}-fpm-{$user}.sock", $paths, $probe['omit'] ?? [])
+                ?? throw new StepBlocked("{$site->domain} has a vhost with rules of its own, and that vhost is not in the configuration backup of {$source->name}.");
+
+            // Zones the vhost names whose caches lie in the directory of the site: defined where the site is now.
+            $zones = collect($probe['zones'] ?? [])->map(fn (array $zone) => str_replace(array_keys($paths), array_values($paths), $zone['line'].' '))
+                ->filter(fn (string $line) => preg_match('/keys_zone=([A-Za-z0-9_]+):/', $line, $zone) === 1 && preg_match('/\b'.preg_quote($zone[1], '/').'\b/', $custom['body']) === 1)
+                ->map(fn (string $line) => trim($line))->values();
+
+            if ($zones->isNotEmpty()) {
+                $directories = $zones->map(fn (string $line) => preg_match('#^\S+ (/\S+) #', $line, $found) === 1 ? escapeshellarg($found[1]) : null)->filter()->implode(' ');
+
+                $this->root($target, "WEB=\$(awk '\$1 == \"user\" {gsub(\";\", \"\", \$2); print \$2; exit}' /etc/nginx/nginx.conf); WEB=\${WEB:-www-data}\n"
+                    ."for dir in {$directories}; do mkdir -p \"\$dir\" && chown -R \"\$WEB\":\"\$WEB\" \"\$dir\" && chmod 750 \"\$dir\"; done\n"
+                    ."cat > /etc/nginx/conf.d/zones-{$site->domain}.conf <<'ZONES'\n# Written by the Vito migrator: cache zones of {$site->domain}.\n".$zones->implode("\n")."\nZONES");
+                $lines[] = 'Web server: '.$zones->count().' cache '.($zones->count() === 1 ? 'zone' : 'zones').' of the site '.($zones->count() === 1 ? 'is' : 'are').' defined again, with the cache in the directory of the site where it is now.';
+            }
+
+            $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->proxyVhost($site, $root, $custom, $certificates)."\nVHOST\nnginx -t && systemctl reload nginx");
+            $lines[] = 'Nginx vhost written: HTTPS, redirect from HTTP, and the rules the old vhost held, with PHP at the pool of the site.'
+                .($custom['omitted'] ? ' Left out as no longer needed: '.implode(', ', $custom['omitted']).'.' : '');
+
+            if (str_starts_with($certificates, self::CARRIED_OVER)) {
+                $lines[] = $this->replaceCarriedOverCertificate($site, $target, $root)
+                    ?? '! A new certificate could not be issued yet. The site keeps running on the one it had; the last step asks for it again.';
+            }
+
+            return $lines;
+        }
+
         // A site whose vhost passed requests on to an application keeps doing so, with the rules it had for that.
         if (filled($probe['proxy'] ?? null)) {
             $proxied = ConfigBackup::proxied($source, $site)
@@ -689,7 +724,7 @@ class VitoSiteSetup
 
         return <<<NGX
         # {$site->domain}. Written by the Vito migrator; vhost generation is switched off for this site in Vito,
-        # because the site passes requests on to an application with rules of its own.
+        # because the site is served with the rules its vhost held on the old server.
         server {
             listen 80;
             listen [::]:80;

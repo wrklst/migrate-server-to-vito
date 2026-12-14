@@ -207,6 +207,8 @@ class SiteBackup
             $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease, TransferScript::sitePath(Panel::Forge, $site));
             $php = '/usr/bin/php'.VitoServices::phpVersion();
             $volumeHome = $volume !== null ? "{$volume['mount']}/home" : '';
+            $oldBrowsers = '/home/'.TransferScript::loginUser(Panel::Forge).'/.cache/puppeteer';
+            $newBrowsers = HostExtras::BROWSERS;
             $refresh = <<<BASH
             # What the one user of the old server had for all sites, each site user gets for itself: the key that
             # private repositories and packages are fetched with, and the settings of Git, Composer and npm.
@@ -218,6 +220,8 @@ class SiteBackup
                 for f in .gitconfig .npmrc; do [ -f "\$V/\$f" ] && [ ! -e "\$H/\$f" ] && install -o {$user} -g {$user} -m 600 "\$V/\$f" "\$H/\$f"; done
                 for f in .config/composer/auth.json .composer/auth.json; do [ -f "\$V/\$f" ] && [ ! -e "\$H/.config/composer/auth.json" ] && install -d -o {$user} -g {$user} \$H/.config \$H/.config/composer && install -o {$user} -g {$user} -m 600 "\$V/\$f" \$H/.config/composer/auth.json; done
             fi
+            # Browsers Puppeteer downloaded lay in the home directory of the old user and are in a place for all now.
+            [ -f {$base}/shared/.env ] && sed -i 's#{$oldBrowsers}#{$newBrowsers}#g' {$base}/shared/.env
             R={$base}/releases/initial
             rm -f \$R/bootstrap/cache/*.php {$base}/shared/storage/framework/down {$base}/shared/storage/framework/maintenance.php
             if [ -f \$R/artisan ]; then

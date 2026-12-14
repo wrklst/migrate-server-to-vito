@@ -28,7 +28,7 @@ class ForgeScripts
         foreach (preg_split('/\R/', trim($forgeScript)) ?: [] as $line) {
             $trimmed = trim($line);
 
-            if (in_array($trimmed, ['$CREATE_RELEASE()', '$ACTIVATE_RELEASE()'], true) || preg_match('#^cd\s+(\$FORGE_RELEASE_DIRECTORY|\$FORGE_SITE_PATH|/home/[^/\s]+/'.preg_quote($site->domain, '#').'(/current)?)/?\s*$#', $trimmed) === 1) {
+            if (in_array($trimmed, ['$CREATE_RELEASE()', '$ACTIVATE_RELEASE()'], true) || preg_match('#^cd\s+(\$FORGE_RELEASE_DIRECTORY|\$FORGE_SITE_PATH|(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/'.preg_quote($site->domain, '#').'(/current)?)/?\s*$#', $trimmed) === 1) {
                 continue;
             }
 
@@ -87,7 +87,7 @@ class ForgeScripts
 
             // The release directory is where the script already is; Git is done by the release script itself.
             if ($trimmed === '$CREATE_RELEASE()' || preg_match('/^git\s+pull\b/', $trimmed) === 1
-                || preg_match('#^cd\s+(\$FORGE_RELEASE_DIRECTORY|\$FORGE_SITE_PATH|/home/[^/\s]+/'.preg_quote($site->domain, '#').'(/current)?)/?\s*$#', $trimmed) === 1) {
+                || preg_match('#^cd\s+(\$FORGE_RELEASE_DIRECTORY|\$FORGE_SITE_PATH|(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/'.preg_quote($site->domain, '#').'(/current)?)/?\s*$#', $trimmed) === 1) {
                 continue;
             }
 
@@ -126,7 +126,8 @@ class ForgeScripts
     {
         $php = 'php'.VitoServices::phpVersion();
 
-        $line = preg_replace('#/home/[^/\s]+/'.preg_quote($site->domain, '#').'(/current)?(?=/|\s|$|["\'])#', $path, $line);
+        // The directory of the site, however the script names it: in full, from the home directory, or with $HOME.
+        $line = preg_replace('#(?<![\w/.-])(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+)/'.preg_quote($site->domain, '#').'(/current)?(?=/|\s|$|["\'])#', $path, $line);
 
         $line = strtr($line, [
             '$FORGE_RELEASE_DIRECTORY' => $path,

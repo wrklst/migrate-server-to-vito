@@ -9,6 +9,7 @@ use App\Models\Connection;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
+use App\Services\ForgeScripts;
 use App\Services\LiveCopy;
 use App\Services\PlanBuilder;
 use App\Services\VitoSiteSetup;
@@ -213,4 +214,19 @@ test('what the web server cannot read below a web root is found and said', funct
 
     expect(VitoSiteSetup::unreadableLine(['/downloads/a1']))->toStartWith('! The web server cannot read 1 path')->toContain('chmod g+rX')
         ->and(VitoSiteSetup::unreadableLine([]))->toBeNull();
+});
+
+test('a deploy script that names the site from the home directory names it where it is on vito', function () {
+    $parts = ForgeScripts::release($this->img, implode("\n", [
+        '$CREATE_RELEASE()', 'cd $FORGE_RELEASE_DIRECTORY', 'npm run build', '$ACTIVATE_RELEASE()',
+        'cd ~/img.example/current/public && rm -f downloads && ln -s ../storage/app/downloads ./downloads',
+        'cd $HOME/img.example/current && php artisan about', 'cp ~/other.example/file ~/.npmrc.bak', '$RESTART_QUEUES()',
+    ]));
+
+    // The link the web server needs is made in the release that is live, not in a directory that is not there.
+    expect($parts['after'])->toContain('cd "$BASE/current"/public && rm -f downloads && ln -s ../storage/app/downloads ./downloads')
+        ->toContain('cd "$BASE/current" && ')
+        // What is not the directory of this site stays as it is.
+        ->toContain('cp ~/other.example/file ~/.npmrc.bak')
+        ->not->toContain('~/img.example');
 });

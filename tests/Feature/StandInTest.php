@@ -199,3 +199,18 @@ test('what the web server serves straight from the storage of a forge site stays
     Process::fake(fn () => Process::result("READABLE failed\n"));
     expect($keep->invoke(app(VitoSiteSetup::class), $this->img, $vito, '/x'))->toStartWith('! ');
 });
+
+test('what the web server cannot read below a web root is found and said', function () {
+    $vito = Server::factory()->create(['name' => 'rebuilt', 'panel' => Panel::Vito, 'ip_address' => '203.0.113.7']);
+    Site::factory()->on($vito)->create(['domain' => 'docs.example', 'is_wordpress' => false, 'public_folder' => '/public']);
+    Process::fake(fn () => Process::result("UNREADABLE /downloads/a1\nUNREADABLE /downloads/a2\n"));
+
+    $this->artisan('migrator:readable', ['server' => 'rebuilt'])->assertSuccessful()
+        ->expectsOutputToContain('"sites_with_unreadable_paths": 1')->expectsOutputToContain('/downloads/a1');
+
+    // The web server is asked as the user it runs as, links are followed, PHP sources and hidden files do not count.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'sudo -u "$WEB" find -L "$R"') && str_contains((string) $process->input, "! -name '*.php'") && str_contains((string) $process->input, '.deploy/current'));
+
+    expect(VitoSiteSetup::unreadableLine(['/downloads/a1']))->toStartWith('! The web server cannot read 1 path')->toContain('chmod g+rX')
+        ->and(VitoSiteSetup::unreadableLine([]))->toBeNull();
+});

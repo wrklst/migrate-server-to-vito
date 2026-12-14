@@ -81,11 +81,14 @@ class VitoSiteSetup
             $lines[] = '! '.implode(', ', $elsewhere).' '.(count($elsewhere) === 1 ? 'leads' : 'lead').' to another server of the inventory, so the certificate does not cover '.(count($elsewhere) === 1 ? 'it' : 'them').'. The site still answers under '.(count($elsewhere) === 1 ? 'that name' : 'those names').' here.';
         }
 
-        // On Forge the web server ran as the user of the sites, so it could serve whatever the application wrote,
-        // also what the application made for its owner only. Here it reads through the group of the site user.
-        if (SetupItem::query()->where('site_id', $site->id)->where('key', 'git')->value('data')['forge'] ?? false) {
+        // On Vito the web server is a user of its own and reads the files of a site through the group of the site
+        // user. Where the web server ran as the owner of the files, as on Forge, it could serve whatever the
+        // application wrote, also what the application made for its owner only.
+        if (! $site->is_wordpress) {
             $lines[] = $this->keepReadable($site, $target, $root);
         }
+
+        $lines[] = self::unreadableLine($this->unreadable($target, $root));
 
         // A PHP site whose vhost holds rules somebody wrote keeps them.
         if ($probe['custom_vhost'] ?? false) {
@@ -767,6 +770,35 @@ class VitoSiteSetup
         {$body}
         }
         NGX;
+    }
+
+    /**
+     * What lies below a web root, links followed, that the web server cannot read: it would answer "forbidden"
+     * for it. PHP sources are read by PHP, as the site user, and do not count; neither does what is hidden.
+     *
+     * @return list<string> Paths, relative to the web root; at most 20.
+     */
+    public function unreadable(Server $target, string $root): array
+    {
+        $output = $this->root($target, <<<BASH
+        WEB=\$(awk '\$1 == "user" {gsub(";", "", \$2); print \$2; exit}' /etc/nginx/nginx.conf); WEB=\${WEB:-www-data}
+        R={$root}
+        [ -d "\$R" ] || exit 0
+        sudo -u "\$WEB" find -L "\$R" -xdev \( -name '.*' -prune \) -o \( -name node_modules -prune \) -o \( -name vendor -prune \) -o \( -type d ! -executable -prune -print \) -o \( -type d ! -readable -prune -print \) -o \( -type f ! -readable ! -name '*.php' -print \) 2> /dev/null | head -n 20 | sed "s#^\$R/*#UNREADABLE /#"
+        BASH);
+
+        preg_match_all('/^UNREADABLE (.+)$/m', $output, $found);
+
+        return $found[1];
+    }
+
+    /**
+     * @param  list<string>  $paths
+     */
+    public static function unreadableLine(array $paths): ?string
+    {
+        return $paths === [] ? null : '! The web server cannot read '.(count($paths) >= 20 ? 'at least 20 paths' : count($paths).' '.Str::plural('path', count($paths))).' below the web root and answers "forbidden" for them: '
+            .implode(', ', array_slice($paths, 0, 5)).(count($paths) > 5 ? ', …' : '').'. They are made for their owner only; give the group read access (chmod g+rX), and where the application makes them that way, let it make them readable.';
     }
 
     /**

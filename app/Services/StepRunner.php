@@ -648,7 +648,15 @@ class StepRunner
 
         $files = app(LiveCopy::class)->syncBack($step->sourceServer, $step->targetServer, $path);
 
-        return "{$path} is as it is on {$step->sourceServer->name}: ".number_format($files).' files, with what was uploaded, made and deployed there since it took over. Look at the site here before DNS comes back.';
+        // As on the stand-in: the background processes run before DNS comes back, so the site can be looked at
+        // with them and no job waits for them afterwards. Their queues are on the server they run on.
+        $configure = $step->sibling(StepType::ConfigureSite);
+        $workers = trim($this->startScheduledWork($configure, $created, (string) $this->servedFrom($step, $created), workersOnly: true));
+
+        return implode("\n", array_filter([
+            "{$path} is as it is on {$step->sourceServer->name}: ".number_format($files).' files, with what was uploaded, made and deployed there since it took over. Look at the site here before DNS comes back.',
+            $workers,
+        ]));
     }
 
     /**

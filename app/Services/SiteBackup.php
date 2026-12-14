@@ -220,6 +220,12 @@ class SiteBackup
                 for f in .gitconfig .npmrc; do [ -f "\$V/\$f" ] && [ ! -e "\$H/\$f" ] && install -o {$user} -g {$user} -m 600 "\$V/\$f" "\$H/\$f"; done
                 for f in .config/composer/auth.json .composer/auth.json; do [ -f "\$V/\$f" ] && [ ! -e "\$H/.config/composer/auth.json" ] && install -d -o {$user} -g {$user} \$H/.config \$H/.config/composer && install -o {$user} -g {$user} -m 600 "\$V/\$f" \$H/.config/composer/auth.json; done
             fi
+            # Vito gives the site user a Node.js of its own. Packages of npm that were installed for everybody are
+            # not in it, so its npm is told where they are; the programs that ask npm for that place find them then.
+            if [ -x /usr/bin/npm ] && [ -n "\$(ls "\$(/usr/bin/npm root -g 2>/dev/null)" 2>/dev/null | grep -vxE 'npm|corepack')" ] && ! grep -q '^prefix=' \$H/.npmrc 2>/dev/null; then
+                echo "prefix=\$(/usr/bin/npm config get prefix 2>/dev/null || echo /usr/local)" >> \$H/.npmrc
+                chown {$user}:{$user} \$H/.npmrc && chmod 600 \$H/.npmrc
+            fi
             # Browsers Puppeteer downloaded lay in the home directory of the old user and are in a place for all now.
             [ -f {$base}/shared/.env ] && sed -i 's#{$oldBrowsers}#{$newBrowsers}#g' {$base}/shared/.env
             R={$base}/releases/initial

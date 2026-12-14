@@ -45,8 +45,10 @@ class LiveCopy
         M={$mount}
         SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -p {$target->ssh_port}"
         HOME_DIR=/home/{$user}
+        # This program arrives on standard input; a command on the other server must not read it away.
+        remote() { \$SSH \$T "\$@" < /dev/null; }
 
-        \$SSH \$T "sudo install -d -m 700 -o root -g root \$M && sudo mkdir -p \$M/sites \$M/home \$M/etc \$M/config" || fail "the stand-in server does not let this server in with the key of the machine that runs the migrator"
+        remote "sudo install -d -m 700 -o root -g root \$M && sudo mkdir -p \$M/sites \$M/home \$M/etc \$M/config" || fail "the stand-in server does not let this server in with the key of the machine that runs the migrator"
 
         # A site that runs writes while it is read: a file that is gone again by the time it is its turn is no error.
         push() { rsync -aH --numeric-ids --delete -e "\$SSH" --rsync-path="sudo rsync" "\$@"; local code=\$?; [ \$code -eq 0 ] || [ \$code -eq 24 ]; }
@@ -54,7 +56,7 @@ class LiveCopy
         for domain in {$domains}; do
             SRC="\$HOME_DIR/\$domain"
             [ -d "\$SRC" ] || fail "\$domain has no directory on the server"
-            \$SSH \$T "sudo mkdir -p \$M/sites/\$domain/files"
+            remote "sudo mkdir -p \$M/sites/\$domain/files"
             FILTER=(); LIVE=
             if [ -L "\$SRC/current" ] && [ -d "\$SRC/releases" ]; then
                 LIVE=\$(basename "\$(readlink "\$SRC/current")")
@@ -62,7 +64,7 @@ class LiveCopy
                 FILTER=(--include="/releases/\$LIVE/***" --exclude='/releases/*' --exclude=/current)
             fi
             push "\${FILTER[@]}" "\$SRC/" "\$T:\$M/sites/\$domain/files/" || fail "copying \$domain"
-            echo "SITE \$domain files=\$(\$SSH \$T "sudo find \$M/sites/\$domain/files ! -type d | wc -l") release=\$LIVE"
+            echo "SITE \$domain files=\$(remote "sudo find \$M/sites/\$domain/files ! -type d | wc -l") release=\$LIVE"
         done
 
         # What else the user of the sites had: keys, the configuration of tools, the browsers of Puppeteer.
@@ -71,12 +73,12 @@ class LiveCopy
         # Of the configuration only what this user can read: the web server and AppArmor profiles. What it cannot
         # read is left out, which rsync reports as an incomplete transfer.
         rsync -aH --numeric-ids --delete -e "\$SSH" --rsync-path="sudo rsync" --include=/nginx/ --include='/nginx/***' --include=/apparmor.d/ --include='/apparmor.d/***' --exclude='/*' /etc/ "\$T:\$M/etc/" 2> /dev/null
-        \$SSH \$T "sudo test -f \$M/etc/nginx/nginx.conf" || fail "copying the configuration of the web server"
+        remote "sudo test -f \$M/etc/nginx/nginx.conf" || fail "copying the configuration of the web server"
 
         if [ -d /usr/local/share/fonts ] && [ -n "\$(find /usr/local/share/fonts -type f -print -quit)" ]; then
-            \$SSH \$T "sudo mkdir -p \$M/fonts"
+            remote "sudo mkdir -p \$M/fonts"
             push /usr/local/share/fonts/ "\$T:\$M/fonts/" || fail "copying the fonts in /usr/local/share/fonts"
-            echo "FONTS files=\$(\$SSH \$T "sudo find \$M/fonts -type f | wc -l") source=\$(find /usr/local/share/fonts -type f | wc -l)"
+            echo "FONTS files=\$(remote "sudo find \$M/fonts -type f | wc -l") source=\$(find /usr/local/share/fonts -type f | wc -l)"
         fi
 
         # The archive the vhosts and certificates of the sites are read from, as the rescue system writes it.
@@ -112,7 +114,7 @@ class LiveCopy
 
         $user = TransferScript::loginUser(Panel::Forge);
         $all = Site::query()->where('current_server_id', $source->id)->get();
-        $output = Process::timeout(6 * 3600)->input($this->script($sites, $all, $target, $user))->run($this->ssh($source, $user, agent: true).' bash -s')->output();
+        $output = Process::timeout(6 * 3600)->input($this->script($sites, $all, $target, $user))->run($this->ssh($source, $user, agent: true).' bash -s 2>&1')->output();
 
         if (! str_contains($output, "\nCOPIED") && ! str_starts_with($output, 'COPIED')) {
             throw new RuntimeException('The copy to the stand-in server stopped: '.(preg_match('/^FAILED: (.+)$/m', $output, $failed) === 1 ? $failed[1] : trim(substr($output, -400))).'.');

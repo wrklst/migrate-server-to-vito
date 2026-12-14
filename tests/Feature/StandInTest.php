@@ -86,6 +86,8 @@ test('the copy to the stand-in only reads the old server and lays the site out l
         ->toContain('--exclude=/img.example --exclude=/shop.example')->toContain("--include='/.cache/puppeteer/***'")
         ->toContain('push /usr/local/share/fonts/ "$T:$M/fonts/"')
         ->toContain('certificate/fullchain.pem')
+        // The program is read from standard input, so no command on the other server may read from it.
+        ->toContain('remote() { $SSH $T "$@" < /dev/null; }')->not->toMatch('/^\s*\$SSH \$T /m')
         // Nothing on the old server is stopped, changed or removed, but the archive in the home directory.
         ->not->toContain('artisan')->not->toContain('systemctl')->not->toContain('sudo rm')->not->toContain('--remove-source-files');
 });
@@ -157,4 +159,13 @@ test('the old server is not taken offline before the stand-in answers, and dns t
 
     // What the site wrote last is pushed by the old server, added to what the stand-in has, never over it.
     Process::assertRan(fn ($process) => str_contains((string) $process->input, '--ignore-existing') && str_contains((string) $process->input, '/home/forge/img.example/storage/app/ vito@203.0.113.9:/home/imgexample/img.example/storage/app/'));
+});
+
+test('a site user finds the npm packages installed for everybody, and imagick gets its codecs', function () {
+    $restore = (string) file_get_contents(app_path('Services/SiteBackup.php'));
+    $setup = (string) file_get_contents(app_path('Services/VitoSiteSetup.php'));
+
+    // Vito's own Node.js of the site user comes first in the path of its workers; without this Puppeteer is not found.
+    expect($restore)->toContain('echo "prefix=\$(/usr/bin/npm config get prefix 2>/dev/null || echo /usr/local)" >> \$H/.npmrc')
+        ->and($setup)->toContain('libheif-plugin-libde265')->toContain("'^libmagickcore-[0-9.]+q16-[0-9]+-extra\\$'");
 });

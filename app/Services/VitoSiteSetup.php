@@ -279,6 +279,13 @@ class VitoSiteSetup
         export DEBIAN_FRONTEND=noninteractive
         apt-get install -y -q libnginx-mod-http-brotli-filter libnginx-mod-http-brotli-static >/dev/null 2>&1 || true
         for package in {$modules}; do dpkg -s \$package >/dev/null 2>&1 || apt-get install -y -q \$package >/dev/null 2>&1 || true; done
+        # ImageMagick reads SVG, WMF, EXR and more only with the codecs the distribution keeps in a package of their
+        # own, and HEIC only with a decoder. A panel installs them with the extension; here they are asked for.
+        case " {$modules} " in *-imagick\ *)
+            for package in \$(apt-cache search --names-only '^libmagickcore-[0-9.]+q16-[0-9]+-extra\$' 2>/dev/null | awk '{print \$1}' | sort | tail -n 1) libheif-plugin-libde265; do
+                dpkg -s \$package >/dev/null 2>&1 || apt-get install -y -q \$package >/dev/null 2>&1 || true
+            done;;
+        esac
         command -v wp >/dev/null || { curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp; }
 
         cat > /etc/php/{$php}/mods-available/{$user}.ini <<'INI'

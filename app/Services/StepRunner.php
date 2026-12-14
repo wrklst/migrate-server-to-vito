@@ -479,6 +479,20 @@ class StepRunner
         $target = $step->targetServer;
         $lines = [];
         $handled = [];
+        $leg = $this->standInLeg($step);
+
+        // Between a stand-in and the server it stands in for, both answer for the site for a moment. A job that
+        // is being worked on would finish where nobody asks for it any more, so DNS waits until none is, and
+        // what the site has written so far is on the other server before the first request arrives there.
+        if ($leg !== null) {
+            $busy = rescue(fn () => $this->pendingJobs($step, $leg), null, report: false);
+
+            if ($busy > 0) {
+                throw new StepNotReady("{$busy} ".Str::plural('job', $busy)." of {$site->domain} ".($busy === 1 ? 'is' : 'are')." waiting or being worked on on {$source->name}. DNS was not touched. Run this step again in a moment.");
+            }
+
+            $this->handOver($step, $leg);
+        }
 
         $records = collect(Dns::clients())->flatMap(fn (DnsClient $client, string $provider) => array_map(
             fn (array $record) => [...$record, 'provider' => $provider, 'client' => $client],
@@ -514,15 +528,14 @@ class StepRunner
             $lines[] = "! {$hostname} has no A, AAAA or CNAME record at a connected DNS provider. If its DNS is hosted elsewhere, point it at {$target->ip_address} by hand.";
         }
 
-        $leg = $this->standInLeg($step);
-
         // On a stand-in the site is a guest: where it lives stays its own server.
         if ($leg !== 'out') {
             $this->arrive($step);
         }
 
         if ($leg !== null) {
-            $lines[] = rescue(fn () => $this->handOver($step, $leg), '! What the site wrote on '.$source->name.' in its last minutes could not be handed over. Compare the storage directories by hand.', report: false);
+            // Whoever still had the old address for a second may have started a job there: its result follows.
+            $lines[] = rescue(fn () => $this->handOver($step, $leg, 180), '! What the site wrote on '.$source->name.' in its last minutes could not be handed over. Compare the storage directories by hand.', report: false);
         }
 
         return implode("\n", array_filter($lines));
@@ -641,7 +654,7 @@ class StepRunner
     /**
      * After DNS moved: hand over the files the site wrote into its storage on the server it left since it was copied.
      */
-    private function handOver(MigrationStep $step, string $leg): ?string
+    private function handOver(MigrationStep $step, string $leg, int $seconds = 0): ?string
     {
         $site = $step->site;
         $created = $step->sibling(StepType::CreateSite);
@@ -651,9 +664,25 @@ class StepRunner
         $onVito = ($released ? $base.'/'.ReleaseDeployment::DIRECTORY.'/shared' : $base).'/storage/app';
         $from = $leg === 'out' ? TransferScript::sitePath(Panel::Forge, $site).'/storage/app' : $onVito;
 
-        $handed = app(LiveCopy::class)->handOver($step->sourceServer, $leg === 'out' ? Panel::Forge : Panel::Vito, $from, $step->targetServer, $onVito, $user);
+        $handed = app(LiveCopy::class)->handOver($step->sourceServer, $leg === 'out' ? Panel::Forge : Panel::Vito, $from, $step->targetServer, $onVito, $user, $seconds);
 
-        return $handed > 0 ? "{$handed} ".Str::plural('file', $handed)." the site wrote on {$step->sourceServer->name} since it was copied ".($handed === 1 ? 'was' : 'were').' handed over.' : null;
+        return $seconds === 0 ? null : 'For three minutes after the switch, what the site still wrote on '.$step->sourceServer->name.' was handed over: '.($handed > 0 ? "{$handed} ".Str::plural('file', $handed).'.' : 'nothing came any more.');
+    }
+
+    /**
+     * The queued jobs of the site that wait or are worked on, on the server it is about to leave.
+     */
+    private function pendingJobs(MigrationStep $step, string $leg): ?int
+    {
+        $site = $step->site;
+
+        if ($leg === 'out') {
+            return app(LiveCopy::class)->pendingJobs($step->sourceServer, Panel::Forge, TransferScript::livePath(Panel::Forge, $site), TransferScript::loginUser(Panel::Forge), preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? "php{$site->php_version}" : 'php');
+        }
+
+        $created = $step->sibling(StepType::CreateSite);
+
+        return app(LiveCopy::class)->pendingJobs($step->sourceServer, Panel::Vito, (string) $this->servedFrom($step, $created), $created?->metaValue('user', $site->systemUser()) ?? $site->systemUser(), 'php'.VitoServices::phpVersion());
     }
 
     /**

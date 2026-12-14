@@ -134,7 +134,10 @@ test('the old server is not taken offline before the stand-in answers, and dns t
     $this->standIn->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_status' => 'ready']);
     MigrationStep::query()->where('type', StepType::CaptureSetup)->update(['status' => StepStatus::Done]);
     MigrationStep::query()->where('type', StepType::CreateVolume)->update(['status' => StepStatus::Done]);
-    Process::fake(fn () => Process::result("offline\nHANDED 3\n"));
+    $busy = true;
+    Process::fake(function ($process) use (&$busy) {
+        return Process::result(str_contains((string) $process->input, 'countPending') ? ($busy ? 'PENDING 2' : 'PENDING 0') : "offline\nHANDED 3\n");
+    });
 
     $this->post(route('steps.run', $offline = MigrationStep::query()->where('type', StepType::TakeOffline)->first()), ['confirmation' => 'forge-one']);
     expect($offline->refresh())->status->toBe(StepStatus::Pending)->output->toContain('img.example (on stand-in)');
@@ -151,14 +154,20 @@ test('the old server is not taken offline before the stand-in answers, and dns t
         'api.bunny.net/dnszone/*' => Http::response(null, 204),
     ]);
 
+    // While a job is being worked on, DNS stays where it is.
+    $this->post(route('steps.run', $switch));
+    expect($switch->refresh())->status->toBe(StepStatus::Waiting)->output->toContain('2 jobs of img.example are waiting or being worked on on forge-one')->toContain('DNS was not touched');
+    Http::assertNothingSent();
+
+    $busy = false;
     $this->post(route('steps.run', $switch));
 
-    expect($switch->refresh())->status->toBe(StepStatus::Done)->output->toContain('A img.example: 203.0.113.1 → 203.0.113.9')->toContain('3 files the site wrote on forge-one')
+    expect($switch->refresh())->status->toBe(StepStatus::Done)->output->toContain('A img.example: 203.0.113.1 → 203.0.113.9')->toContain('handed over: 3 files')
         // The site is a guest on the stand-in: for the rebuild it still belongs to its server and to Forge.
         ->and($this->img->refresh())->current_server_id->toBe($this->forge->id)->forge_id->toBe(77);
 
     // What the site wrote last is pushed by the old server, added to what the stand-in has, never over it.
-    Process::assertRan(fn ($process) => str_contains((string) $process->input, '--ignore-existing') && str_contains((string) $process->input, '/home/forge/img.example/storage/app/ vito@203.0.113.9:/home/imgexample/img.example/storage/app/'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, '--update') && str_contains((string) $process->input, 'END=$((SECONDS + 180))') && str_contains((string) $process->input, '/home/forge/img.example/storage/app/ vito@203.0.113.9:/home/imgexample/img.example/storage/app/'));
 });
 
 test('a site user finds the npm packages installed for everybody, and imagick gets its codecs', function () {

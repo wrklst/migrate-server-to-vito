@@ -172,28 +172,54 @@ class LiveCopy
     }
 
     /**
-     * What a site wrote on the server it just left, between its copy and the moment DNS moved: files in its
-     * storage that the other server does not have yet are handed over, nothing is overwritten or removed.
+     * What a site writes into its storage on the server it leaves: files the other server does not have, or has
+     * in an older state, are handed over; nothing is removed. Around the moment DNS moves this is repeated for a
+     * while, because a job that was started on the old server finishes there and its result is asked for here.
      *
-     * @param  string  $from  The storage directory on the server the site left.
-     * @param  string  $to  The storage directory on the server it is on now.
+     * @param  string  $from  The storage directory on the server the site leaves.
+     * @param  string  $to  The storage directory on the server it goes to.
+     * @param  int  $seconds  How long to keep handing over, every two seconds; 0 for once.
      * @return int The number of files handed over.
      */
-    public function handOver(Server $left, Panel $leftPanel, string $from, Server $now, string $to, string $user): int
+    public function handOver(Server $left, Panel $leftPanel, string $from, Server $now, string $to, string $user, int $seconds = 0): int
     {
         $login = TransferScript::loginUser(Panel::Vito);
         $remote = '-e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15';
 
         // From a Forge server its user pushes; from a server of Vito the new one pulls, as root on both ends.
-        $script = $leftPanel === Panel::Forge
-            ? "[ -d {$from} ] || { echo 'HANDED 0'; exit 0; }\n"
-                ."echo \"HANDED \$(rsync -a --ignore-existing --itemize-changes {$remote} -p {$now->ssh_port}\" --rsync-path=\"sudo rsync\" --chown={$user}:{$user} {$from}/ {$login}@{$now->ip_address}:{$to}/ | grep -c '^<f')\""
-            : "sudo test -d {$to} || { echo 'HANDED 0'; exit 0; }\n"
-                ."echo \"HANDED \$(sudo --preserve-env=SSH_AUTH_SOCK rsync -a --ignore-existing --itemize-changes {$remote} -p {$left->ssh_port}\" --rsync-path=\"sudo rsync\" {$login}@{$left->ip_address}:{$from}/ {$to}/ | grep -c '^>f')\"";
+        [$exists, $once] = $leftPanel === Panel::Forge
+            ? ["[ -d {$from} ]", "rsync -a --update --itemize-changes {$remote} -p {$now->ssh_port}\" --rsync-path=\"sudo rsync\" --chown={$user}:{$user} {$from}/ {$login}@{$now->ip_address}:{$to}/ < /dev/null | grep -c '^<f'"]
+            : ["sudo test -d {$to}", "sudo --preserve-env=SSH_AUTH_SOCK rsync -a --update --itemize-changes {$remote} -p {$left->ssh_port}\" --rsync-path=\"sudo rsync\" {$login}@{$left->ip_address}:{$from}/ {$to}/ < /dev/null | grep -c '^>f'"];
 
-        $output = Process::timeout(3600)->input($script)->run($this->ssh($leftPanel === Panel::Forge ? $left : $now, $leftPanel === Panel::Forge ? TransferScript::loginUser(Panel::Forge) : $login, agent: true).' bash -s')->output();
+        $script = <<<BASH
+        {$exists} || { echo "HANDED 0"; exit 0; }
+        TOTAL=0; END=\$((SECONDS + {$seconds}))
+        while :; do
+            N=\$({$once}); TOTAL=\$((TOTAL + \${N:-0}))
+            [ \$SECONDS -ge \$END ] && break
+            sleep 2
+        done
+        echo "HANDED \$TOTAL"
+        BASH;
+
+        $output = Process::timeout($seconds + 3600)->input($script)->run($this->ssh($leftPanel === Panel::Forge ? $left : $now, $leftPanel === Panel::Forge ? TransferScript::loginUser(Panel::Forge) : $login, agent: true).' bash -s')->output();
 
         return preg_match('/^HANDED (\d+)$/m', $output, $found) === 1 ? (int) $found[1] : throw new RuntimeException('What the site wrote last on the server it left could not be handed over: '.trim(substr($output, -300)));
+    }
+
+    /**
+     * How many queued jobs of a Laravel application with Horizon are waiting or being worked on right now; null
+     * where that cannot be told.
+     */
+    public function pendingJobs(Server $server, Panel $panel, string $path, string $user, string $php): ?int
+    {
+        $code = 'echo "PENDING ".(interface_exists(\Laravel\Horizon\Contracts\JobRepository::class) ? app(\Laravel\Horizon\Contracts\JobRepository::class)->countPending() : "unknown");';
+        $run = "cd {$path} 2> /dev/null && [ -f artisan ] && {$php} artisan tinker --execute=".escapeshellarg($code).' 2> /dev/null';
+        $command = $panel === Panel::Forge ? $run : "sudo -u {$user} bash -c ".escapeshellarg($run);
+
+        $output = Process::timeout(60)->input($command)->run($this->ssh($server, TransferScript::loginUser($panel)).' bash -s')->output();
+
+        return preg_match('/PENDING (\d+)/', $output, $found) === 1 ? (int) $found[1] : null;
     }
 
     private function ssh(Server $server, string $user, bool $agent = false): string

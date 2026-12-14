@@ -445,7 +445,7 @@ test('a restored site answers with the certificate it had on spinupwp, which is 
     $this->post(route('steps.run', $step = readyToConfigure($this->server, $this->shop)));
 
     expect($step->refresh())->status->toBe(StepStatus::Done)
-        ->output->toContain('The certificate the site had on SpinupWP is in place, valid until')->toContain('A new certificate was issued over HTTP and replaced it');
+        ->output->toContain('The certificate the site had on its old server is in place, valid until')->toContain('A new certificate was issued over HTTP and replaced it');
 
     // The vhost goes live with the old certificate first; only then Let's Encrypt is asked.
     Process::assertRan(fn ($process) => str_contains((string) $process->input, 'cat > /etc/ssl/vito-migrator/shop.example/privkey.pem') && str_contains((string) $process->input, 'PRIVATE KEY'));

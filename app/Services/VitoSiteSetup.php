@@ -116,7 +116,7 @@ class VitoSiteSetup
         // answers the challenge; if that does not work yet, the last step asks again.
         if (str_starts_with($certificates, self::CARRIED_OVER)) {
             $lines[] = $this->replaceCarriedOverCertificate($site, $target, $root)
-                ?? '! A new certificate could not be issued yet. The site keeps running on the one from SpinupWP; the last step asks for it again.';
+                ?? '! A new certificate could not be issued yet. The site keeps running on the one from its old server; the last step asks for it again.';
         }
 
         if ($probe['crontab'] !== '' && $inPlace) {
@@ -141,7 +141,7 @@ class VitoSiteSetup
 
             if (trim($this->root($target, '[ -d '.self::CARRIED_OVER."/{$site->domain} ] && echo carried || echo own")) === 'carried'
                 && $this->replaceCarriedOverCertificate($site, $target, TransferScript::webRoot(Panel::Vito, $site, $path)) === null) {
-                throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $this->certificateNames($site, $target)).'. The site runs on the certificate it had on SpinupWP, which does not renew. '
+                throw new RuntimeException("Let's Encrypt still issues no certificate for ".implode(', ', $this->certificateNames($site, $target)).'. The site runs on the certificate it had on its old server, which does not renew. '
                     .Str::limit($this->root($target, "tail -n 6 /root/certbot-{$site->domain}.log 2>/dev/null || true"), 400));
             }
 
@@ -450,7 +450,7 @@ class VitoSiteSetup
     }
 
     /**
-     * The certificate for a site on a server that was rebuilt in place. The one the site had on SpinupWP is put
+     * The certificate for a site on a server that was rebuilt in place. The one the site had on its old server is put
      * back from the configuration backup where it is still good, so the site does not depend on Let's Encrypt
      * answering at the moment it comes back. Without it a new one is issued over HTTP.
      *
@@ -470,7 +470,7 @@ class VitoSiteSetup
         $old = ConfigBackup::certificate($source, $site, $this->certificateNames($site, $target));
 
         if ($state === 'carried') {
-            return [$carried, 'The certificate the site had on SpinupWP is in place'.($old ? ', valid until '.$old['expires']->toFormattedDateString() : '').'.'];
+            return [$carried, 'The certificate the site had on its old server is in place'.($old ? ', valid until '.$old['expires']->toFormattedDateString() : '').'.'];
         }
 
         if ($old === null) {
@@ -480,7 +480,7 @@ class VitoSiteSetup
         $this->root($target, "install -d -m 700 {$carried}\ncat > {$carried}/fullchain.pem <<'PEM'\n".trim($old['fullchain'])."\nPEM\n"
             ."cat > {$carried}/privkey.pem <<'PEM'\n".trim($old['privkey'])."\nPEM\nchmod 600 {$carried}/privkey.pem");
 
-        return [$carried, 'The certificate the site had on SpinupWP is in place, valid until '.$old['expires']->toFormattedDateString().'.'];
+        return [$carried, 'The certificate the site had on its old server is in place, valid until '.$old['expires']->toFormattedDateString().'.'];
     }
 
     /**
@@ -596,7 +596,7 @@ class VitoSiteSetup
         NGX;
 
         return <<<NGX
-        # {$site->domain}, migrated from SpinupWP. Written by the Vito migrator; vhost generation is switched off
+        # {$site->domain}. Written by the Vito migrator; vhost generation is switched off
         # for this site in Vito, because Vito has no page cache and no WordPress hardening rules.
         server {
             listen 80;

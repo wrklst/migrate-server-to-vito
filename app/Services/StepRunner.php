@@ -402,7 +402,10 @@ class StepRunner
 
             $ssh(
                 'D=$(lsblk -lnpo NAME,FSTYPE | awk \'$2=="ext4"{print $1}\' | head -1); mkdir -p /mnt/r && mount $D /mnt/r && mkdir -p /mnt/r/root/.ssh && chmod 700 /mnt/r/root/.ssh'
-                .' && printf \'%s\n\' '.escapeshellarg($keys).' >> /mnt/r/root/.ssh/authorized_keys && chmod 600 /mnt/r/root/.ssh/authorized_keys && umount /mnt/r',
+                .' && printf \'%s\n\' '.escapeshellarg($keys).' >> /mnt/r/root/.ssh/authorized_keys && chmod 600 /mnt/r/root/.ssh/authorized_keys'
+                // A server that was rebuilt without a key gets a root password that has to be changed at the first
+                // login. With it SSH refuses every login that has no terminal, also one with a key.
+                .' && sed -i -E "s/^(root:[^:]*):[0-9]*:/\\1:$(( $(date +%s) / 86400 )):/" /mnt/r/etc/shadow && umount /mnt/r',
                 ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null'],
             )->throw();
 
@@ -416,6 +419,17 @@ class StepRunner
 
         if ($probe->failed()) {
             if ($step->metaValue('rescue') === 'done') {
+                // The first attempt after the rescue system may have met the rescue system still: its key is not
+                // the key of the server, and remembered it would turn every later attempt away.
+                Process::run(['ssh-keygen', '-R', $server->ip_address]);
+
+                if (str_contains($probe->errorOutput().$probe->output(), 'password has expired')) {
+                    $step->mergeMeta(['rescue' => null]);
+                    $step->save();
+
+                    throw new StepNotReady('The server answers, but its root password counts as expired, which keeps every login without a terminal out. Run this step again: it goes through the rescue system once more and clears that.');
+                }
+
                 throw new StepNotReady('The server is still rebooting. Check again in a minute.');
             }
 
@@ -1086,6 +1100,13 @@ class StepRunner
         if ($started !== []) {
             // The backups of the sites save their directories; what a database in a container holds is dumped
             // into them every night. The dumps of every project are taken by one program, scheduled once.
+            // Only where a container holds a database there is something to dump.
+            $databases = collect($projects)->flatMap(fn (array $project) => $project['containers'])->contains(fn (array $container) => preg_match('/postgres|pgvector|postgis|timescale|mysql|mariadb|percona/i', (string) $container['image']) === 1);
+
+            if (! $databases) {
+                return implode("\n", ["Restored {$restored['files']} files to {$path} from the volume.", ...$started]);
+            }
+
             $started[] = app(DockerApps::class)->installDumps($step->targetServer);
             $mount = $this->serverStep($step, StepType::MountVolume);
 

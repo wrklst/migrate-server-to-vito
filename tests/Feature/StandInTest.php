@@ -11,6 +11,7 @@ use App\Models\Server;
 use App\Models\Site;
 use App\Services\LiveCopy;
 use App\Services\PlanBuilder;
+use App\Services\VitoSiteSetup;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
@@ -177,4 +178,24 @@ test('a site user finds the npm packages installed for everybody, and imagick ge
     // Vito's own Node.js of the site user comes first in the path of its workers; without this Puppeteer is not found.
     expect($restore)->toContain('echo "prefix=\$(/usr/bin/npm config get prefix 2>/dev/null || echo /usr/local)" >> \$H/.npmrc')
         ->and($setup)->toContain('libheif-plugin-libde265')->toContain("'^libmagickcore-[0-9.]+q16-[0-9]+-extra\\$'");
+});
+
+test('what the web server serves straight from the storage of a forge site stays readable for it', function () {
+    $vito = Server::factory()->create(['name' => 'rebuilt', 'panel' => Panel::Vito, 'ip_address' => '203.0.113.7']);
+    $keep = new ReflectionMethod(VitoSiteSetup::class, 'keepReadable');
+
+    Process::fake(fn () => Process::result("READABLE /home/imgexample/img.example/.deploy/shared/storage/app/downloads\n"));
+    $line = $keep->invoke(app(VitoSiteSetup::class), $this->img, $vito, '/home/imgexample/img.example/.deploy/current/public');
+
+    expect($line)->toContain('.deploy/shared/storage/app/downloads')->toContain('opened for the web server as it appears');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'find /home/imgexample/img.example/.deploy/current/public -maxdepth 1 -type l')
+        // The program starts at the first column of its file, and watches what is made, moved in or changed.
+        && str_contains((string) $process->input, "\n#!/bin/bash\n") && str_contains((string) $process->input, 'inotifywait -m -r -q -e create -e moved_to -e attrib')
+        && str_contains((string) $process->input, 'vito-web-readable-img.example.service'));
+
+    // A site without such a link gets no service, and one that did not start is said.
+    Process::fake(fn () => Process::result("READABLE none\n"));
+    expect($keep->invoke(app(VitoSiteSetup::class), $this->img, $vito, '/x'))->toBeNull();
+    Process::fake(fn () => Process::result("READABLE failed\n"));
+    expect($keep->invoke(app(VitoSiteSetup::class), $this->img, $vito, '/x'))->toStartWith('! ');
 });

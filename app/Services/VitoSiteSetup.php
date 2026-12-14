@@ -81,6 +81,12 @@ class VitoSiteSetup
             $lines[] = '! '.implode(', ', $elsewhere).' '.(count($elsewhere) === 1 ? 'leads' : 'lead').' to another server of the inventory, so the certificate does not cover '.(count($elsewhere) === 1 ? 'it' : 'them').'. The site still answers under '.(count($elsewhere) === 1 ? 'that name' : 'those names').' here.';
         }
 
+        // On Forge the web server ran as the user of the sites, so it could serve whatever the application wrote,
+        // also what the application made for its owner only. Here it reads through the group of the site user.
+        if (SetupItem::query()->where('site_id', $site->id)->where('key', 'git')->value('data')['forge'] ?? false) {
+            $lines[] = $this->keepReadable($site, $target, $root);
+        }
+
         // A PHP site whose vhost holds rules somebody wrote keeps them.
         if ($probe['custom_vhost'] ?? false) {
             $old = TransferScript::sitePath($source->panel === Panel::Vito ? Panel::Forge : $source->panel, $site);
@@ -761,6 +767,51 @@ class VitoSiteSetup
         {$body}
         }
         NGX;
+    }
+
+    /**
+     * Directories the web server serves straight from the storage of the application, through a link in the web
+     * root: what the application puts there is opened for the group of the site user the moment it appears. An
+     * application that makes a directory per download for its owner only would answer "forbidden" otherwise.
+     */
+    private function keepReadable(Site $site, Server $target, string $root): ?string
+    {
+        $unit = "vito-web-readable-{$site->domain}.service";
+
+        $output = $this->root($target, <<<BASH
+        export DEBIAN_FRONTEND=noninteractive
+        DIRS=""
+        for link in \$(find {$root} -maxdepth 1 -type l 2> /dev/null); do
+            dir=\$(readlink -f "\$link")
+            # Only what lies in the storage of the site, outside the release the link is in.
+            case "\$dir" in */storage/*) [ -d "\$dir" ] && DIRS="\$DIRS \$dir";; esac
+        done
+        [ -n "\$DIRS" ] || { systemctl disable --now {$unit} > /dev/null 2>&1; rm -f /etc/systemd/system/{$unit}; echo "READABLE none"; exit 0; }
+        command -v inotifywait > /dev/null || apt-get install -y -q inotify-tools > /dev/null 2>&1
+        cat > /usr/local/bin/vito-web-readable <<'SH'
+        #!/bin/bash
+        # Written by the Vito migrator. The application makes directories below these for their owner only, which
+        # was enough where the web server ran as that owner. Here the web server reads through the group of the
+        # site user, so what appears is opened for the group at once.
+        [ \$# -gt 0 ] || exit 1
+        find "\$@" \( -type d ! -perm -g+rx -o -type f ! -perm -g+r \) -exec chmod g+rX {} + 2> /dev/null
+        inotifywait -m -r -q -e create -e moved_to -e attrib --format '%w%f' "\$@" | while IFS= read -r path; do
+            if [ -d "\$path" ]; then [ "\$(stat -c %A "\$path" 2> /dev/null | cut -c5,7)" = "rx" ] || chmod g+rx "\$path" 2> /dev/null
+            elif [ -f "\$path" ]; then [ "\$(stat -c %A "\$path" 2> /dev/null | cut -c5)" = "r" ] || chmod g+r "\$path" 2> /dev/null; fi
+        done
+        SH
+        chmod 755 /usr/local/bin/vito-web-readable
+        printf '%s\n' '[Unit]' 'Description=Vito migrator: keep what {$site->domain} offers for download readable for the web server' 'After=local-fs.target' '' '[Service]' "ExecStart=/usr/local/bin/vito-web-readable\$DIRS" 'Restart=always' 'RestartSec=2' '' '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/{$unit}
+        systemctl daemon-reload && systemctl enable {$unit} > /dev/null 2>&1 && systemctl restart {$unit}
+        sleep 1; systemctl is-active --quiet {$unit} && echo "READABLE\$DIRS" || echo "READABLE failed"
+        BASH);
+
+        return match (true) {
+            str_contains($output, 'READABLE none') => null,
+            str_contains($output, 'READABLE failed') => '! The service that keeps the directories the web server serves from the storage of the site readable did not start. Files the application makes for its owner only would answer "forbidden".',
+            preg_match('/^READABLE (.+)$/m', $output, $found) === 1 => 'Served by the web server straight from the storage of the site: '.trim($found[1]).'. What the application writes there is opened for the web server as it appears.',
+            default => null,
+        };
     }
 
     /**

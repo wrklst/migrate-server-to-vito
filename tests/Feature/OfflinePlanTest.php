@@ -364,7 +364,7 @@ test('the restored site is set up from the recorded settings and gets its certif
 
     $this->post(route('steps.run', $configure = offlineStep(StepType::ConfigureSite, $this->shop)));
 
-    expect($configure->refresh())->status->toBe(StepStatus::Done)->output->toContain('pm=static with 20 processes')->toContain('issued over HTTP')->toContain('Page cache: 4h');
+    expect($configure->refresh())->status->toBe(StepStatus::Done)->output->toContain('pm=static with up to 20 processes')->toContain('issued over HTTP')->toContain('Page cache: 4h');
 
     // The old server is gone: nothing is read from it, and no DNS record is touched for the certificate.
     Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, '---CRONTAB---'));

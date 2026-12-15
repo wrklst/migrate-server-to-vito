@@ -9,6 +9,7 @@ use App\Models\DnsRecord;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
@@ -39,9 +40,10 @@ class VitoSiteSetup
      * @param  array{ini: array<string, string>, pm: string, children: int, modules: list<string>, crontab: string}|null  $probe  What was
      *                                                                                                                            recorded while the site ran on SpinupWP; read from the source server when missing.
      * @param  bool  $inPlace  The server was rebuilt where it stood: DNS points at it already and there is no other copy of the site.
+     * @param  list<array{directory: string, paths: array<string, string>, socket: string, user: string}>  $neighbours  The other sites of the old server that are on the target already: a vhost may answer from their directories.
      * @return list<string> What was done, one line each.
      */
-    public function configure(Site $site, Server $source, Server $target, ?string $path = null, ?array $probe = null, bool $inPlace = false): array
+    public function configure(Site $site, Server $source, Server $target, ?string $path = null, ?array $probe = null, bool $inPlace = false, array $neighbours = []): array
     {
         $user = $site->systemUser();
         $path = TransferScript::sitePath(Panel::Vito, $site, $path);
@@ -64,7 +66,7 @@ class VitoSiteSetup
         }
 
         $lines = [
-            'PHP '.$php.': '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with {$probe['children']} processes.",
+            'PHP '.$php.': '.collect($probe['ini'])->map(fn ($value, $key) => "{$key}={$value}")->implode(', ').", pm={$probe['pm']} with up to ".max(5, (int) $probe['children'], (int) ($probe['pool']['pm.max_children'] ?? 0)).' processes.',
             $cache ? "Page cache: {$cache['duration']}{$cache['duration_unit']} with the path, cookie and query parameter rules of SpinupWP; ".($site->is_wordpress ? 'purged through the SpinupWP plugin.' : 'it expires by itself, the site has no plugin that purges it.') : 'No page cache, as on SpinupWP.',
             'Brotli and gzip compression for text responses.',
         ];
@@ -96,8 +98,20 @@ class VitoSiteSetup
             $base = (string) preg_replace('#/'.preg_quote(ReleaseDeployment::DIRECTORY, '#').'/current$#', '', $path);
             $released = $base !== $path;
             $paths = $released ? ["{$old}/current" => $path, "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$path}/"];
-            $custom = ConfigBackup::custom($source, $site, "/run/php/php{$php}-fpm-{$user}.sock", $paths, $probe['omit'] ?? [])
+            // What the vhost names in the directories of other sites of the server is named where those are now.
+            $paths = [...$paths, ...array_merge(...array_column($neighbours, 'paths'))];
+            $custom = ConfigBackup::custom($source, $site, "/run/php/php{$php}-fpm-{$user}.sock", $paths, $probe['omit'] ?? [], array_column($neighbours, 'socket', 'directory'))
                 ?? throw new StepBlocked("{$site->domain} has a vhost with rules of its own, and that vhost is not in the configuration backup of {$source->name}.");
+
+            $everything = $custom['body']."\n".implode("\n", array_column($custom['extra'], 'body'));
+
+            if (preg_match('#'.preg_quote(dirname($old), '#').'/[^\s;]+#', $everything, $elsewhere) === 1) {
+                throw new StepBlocked("The vhost of {$site->domain} answers from {$elsewhere[0]}, the directory of another site of {$source->name}. Set that site up on {$target->name} first, then run this step again.");
+            }
+
+            foreach ($custom['sockets'] as $socket => $directory) {
+                $lines[] = $this->carryPool($source, $target, $socket, $directory, $paths, $neighbours, $user, $php);
+            }
 
             // Zones the vhost names whose caches lie in the directory of the site: defined where the site is now.
             $zones = collect($probe['zones'] ?? [])->map(fn (array $zone) => str_replace(array_keys($paths), array_values($paths), $zone['line'].' '))
@@ -115,7 +129,15 @@ class VitoSiteSetup
 
             $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->proxyVhost($site, $root, $custom, $certificates)."\nVHOST\nnginx -t && systemctl reload nginx");
             $lines[] = 'Nginx vhost written: HTTPS, redirect from HTTP, and the rules the old vhost held, with PHP at the pool of the site.'
-                .($custom['omitted'] ? ' Left out as no longer needed: '.implode(', ', $custom['omitted']).'.' : '');
+                .($custom['omitted'] ? ' Left out as no longer needed: '.implode(', ', $custom['omitted']).'.' : '')
+                .($this->wildcard($site) ? " It answers for every name below {$site->domain}, as before." : '')
+                .($custom['extra'] ? ' Beside it, as the old file held them, servers of their own for '.collect($custom['extra'])->map(fn (array $block) => implode(' ', $block['names']))->implode(', ').'.' : '');
+
+            if ($this->wildcard($site)) {
+                $lines[] = $this->wildcardLine($site, $target, $certificates);
+
+                return $lines;
+            }
 
             if (str_starts_with($certificates, self::CARRIED_OVER)) {
                 $lines[] = $this->replaceCarriedOverCertificate($site, $target, $root)
@@ -180,6 +202,13 @@ class VitoSiteSetup
      */
     public function finish(Site $site, Server $target, ?string $path = null, bool $inPlace = false): array
     {
+        if ($this->wildcard($site)) {
+            $user = $site->systemUser();
+            $this->root($target, "[ -f /root/{$user}.crontab ] && crontab -u {$user} /root/{$user}.crontab; true");
+
+            return ['Cron entries of the site user are installed.', $this->wildcardLine($site, $target, trim($this->root($target, '[ -d '.self::CARRIED_OVER."/{$site->domain} ] && echo ".self::CARRIED_OVER."/{$site->domain} || echo /etc/letsencrypt/live/{$site->domain}")))];
+        }
+
         if ($inPlace) {
             $user = $site->systemUser();
 
@@ -225,7 +254,7 @@ class VitoSiteSetup
         $user ??= $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
         $file = 'probe-'.Str::lower(Str::random(16)).'.php';
         $keys = var_export(self::INI, true);
-        $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; echo json_encode(["ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
+        $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; $pool = []; foreach (glob("/etc/php/".PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION."/fpm/pool.d/*.conf") ?: [] as $f) { $c = @parse_ini_file($f, true, INI_SCANNER_RAW) ?: []; foreach (["pm.max_children", "pm.start_servers", "pm.min_spare_servers", "pm.max_spare_servers", "request_terminate_timeout"] as $k) { if (isset($c[$s["pool"] ?? "www"][$k])) { $pool[$k] = (int) $c[$s["pool"] ?? "www"][$k]; } } } echo json_encode(["pool" => $pool, "ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
 
         // A site behind a password, or one whose front controller swallows the request, does not answer the probe.
         // Then the settings are read from the configuration of PHP-FPM and of the pool of the site instead.
@@ -275,7 +304,14 @@ class VitoSiteSetup
         $poolValues = $ofPool->map(fn ($value, $key) => "php_value[{$key}] = {$value}")->implode("\n");
         $memory = (string) ($ofPool['memory_limit'] ?? '');
         $pm = $probe['pm'] === 'static' ? 'static' : 'dynamic';
-        $children = max(5, (int) $probe['children']);
+        // As many processes as the pool of the site was allowed, not as many as happened to run when it was asked:
+        // a pool that is full answers "bad gateway". On Forge all sites shared one pool; each gets its size.
+        $sizes = $probe['pool'] ?? [];
+        $children = max(5, (int) $probe['children'], (int) ($sizes['pm.max_children'] ?? 0));
+        $spare = isset($sizes['pm.start_servers'], $sizes['pm.min_spare_servers'], $sizes['pm.max_spare_servers']) && $sizes['pm.max_spare_servers'] <= $children && $sizes['pm.min_spare_servers'] <= $sizes['pm.start_servers'] && $sizes['pm.start_servers'] <= $sizes['pm.max_spare_servers']
+            ? "; s/^pm.start_servers = .*/pm.start_servers = {$sizes['pm.start_servers']}/; s/^pm.min_spare_servers = .*/pm.min_spare_servers = {$sizes['pm.min_spare_servers']}/; s/^pm.max_spare_servers = .*/pm.max_spare_servers = {$sizes['pm.max_spare_servers']}/"
+            : '';
+        $terminate = (int) ($sizes['request_terminate_timeout'] ?? 0);
         $modules = implode(' ', array_map(fn (string $module) => "php{$php}-".str_replace('_', '-', $module), array_filter($probe['modules'], fn (string $module) => preg_match('/^[a-z0-9_]+$/', $module) === 1)));
         $oldPath = "/sites/{$site->domain}/files";
         $root = TransferScript::webRoot(Panel::Vito, $site, $path);
@@ -312,7 +348,8 @@ class VitoSiteSetup
         ln -sf /etc/php/{$php}/mods-available/{$user}.ini /etc/php/{$php}/fpm/conf.d/99-{$user}.ini
 
         POOL=/etc/php/{$php}/fpm/pool.d/{$user}.conf
-        sed -i -E 's/^pm = .*/pm = {$pm}/; s/^pm.max_children = .*/pm.max_children = {$children}/' \$POOL
+        sed -i -E 's/^pm = .*/pm = {$pm}/; s/^pm.max_children = .*/pm.max_children = {$children}/{$spare}' \$POOL
+        if [ {$terminate} -gt 0 ]; then sed -i -E '/^request_terminate_timeout/d' \$POOL; echo 'request_terminate_timeout = {$terminate}' >> \$POOL; fi
         # The settings of the site, in its pool. Memory somebody raised for the site since is not taken back.
         megabytes() { case "\$1" in *G|*g) echo \$(( \${1%[Gg]} * 1024 ));; *M|*m) echo \${1%[Mm]};; -1) echo 999999;; *) echo 0;; esac; }
         HAS=\$(grep -m1 -E '^php_(admin_)?value\[memory_limit\]' \$POOL | cut -d= -f2 | tr -d ' ')
@@ -478,33 +515,95 @@ class VitoSiteSetup
             return 'A certificate is in place.';
         }
 
-        $hook = "#!/bin/bash\necho \"\$CERTBOT_DOMAIN \$CERTBOT_VALIDATION\" >> /root/acme/challenges\nfor i in \$(seq 1 100); do [ -f \"/root/acme/go-\$CERTBOT_DOMAIN\" ] && exit 0; sleep 3; done; exit 1\n";
-        $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $site->hostnames()));
+        $this->throughDns($site, $target, $this->wildcard($site) ? $this->certificateNames($site, $target) : $site->hostnames());
+
+        return 'A Let\'s Encrypt certificate was issued through a DNS challenge, before DNS points at the server.';
+    }
+
+    /**
+     * Issue the certificate of a site again through DNS, whatever it has, and let the vhost use it. This is how a
+     * certificate for every name below a domain is renewed: Let's Encrypt gives those out through DNS only.
+     *
+     * @param  bool  $dropDelegation  Delete a record that hands the challenge to somebody else, such as the one Forge sets for its own renewals.
+     * @return list<string>
+     */
+    public function renewThroughDns(Site $site, Server $target, bool $dropDelegation = false, bool $staging = false): array
+    {
+        $names = $this->certificateNames($site, $target);
+        $lines = [];
+
+        foreach (collect($names)->map(fn (string $name) => '_acme-challenge.'.Str::after($name, '*.'))->unique() as $challenge) {
+            foreach (Dns::clients() as $provider => $client) {
+                foreach (array_filter($client->records(), fn (array $record) => $record['fqdn'] === $challenge && $record['type'] === 'CNAME') as $record) {
+                    if (! $dropDelegation) {
+                        throw new StepBlocked("{$challenge} is a CNAME to {$record['value']} at {$provider}: the challenge for this certificate is handed to somebody else, as Forge does for its own renewals. As long as it is there, no certificate can be issued from here. Run the command with --drop-delegation to delete that record; whoever renewed through it can no longer.");
+                    }
+
+                    $client->deleteRecord($record);
+                    DnsRecord::query()->where('provider', $provider)->where('record_id', $record['record_id'])->delete();
+                    $lines[] = "{$challenge}: the CNAME to {$record['value']} was deleted.";
+                }
+            }
+        }
+
+        $this->throughDns($site, $target, $names, renew: true, staging: $staging);
+
+        $live = "/etc/letsencrypt/live/{$site->domain}";
+        $carried = self::CARRIED_OVER."/{$site->domain}";
+        $state = trim($this->root($target, <<<BASH
+        mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+        printf '#!/bin/sh\\nsystemctl reload nginx\\n' > /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh && chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
+        cp -p /etc/nginx/sites-available/{$site->domain} /root/vhost-{$site->domain}.before-certificate
+        sed -i 's#{$carried}/#{$live}/#g' /etc/nginx/sites-available/{$site->domain}
+        if nginx -t > /dev/null 2>&1; then systemctl reload nginx; rm -rf {$carried} /root/vhost-{$site->domain}.before-certificate; echo "ok \$(openssl x509 -in {$live}/fullchain.pem -noout -enddate | cut -d= -f2)"; else cp -p /root/vhost-{$site->domain}.before-certificate /etc/nginx/sites-available/{$site->domain}; echo refused; fi
+        BASH));
+
+        if (! str_starts_with($state, 'ok ')) {
+            throw new RuntimeException("The new certificate of {$site->domain} was issued, but the web server does not load with it. The vhost is as it was.");
+        }
+
+        return [...$lines, 'A certificate for '.implode(', ', $names).' was issued through DNS and the web server answers with it. Valid until '.Carbon::parse(substr($state, 3))->toFormattedDateString().'; it does not renew by itself.'];
+    }
+
+    /**
+     * Have certbot ask for a certificate with DNS challenges, and answer each challenge with a TXT record at the
+     * connected DNS provider. Two names can share one challenge name (a domain and every name below it), so the
+     * challenges are told apart by their order.
+     *
+     * @param  list<string>  $names
+     */
+    private function throughDns(Site $site, Server $target, array $names, bool $renew = false, bool $staging = false): void
+    {
+        $hook = "#!/bin/bash\nN=\$(( \$(wc -l < /root/acme/challenges 2> /dev/null || echo 0) + 1 ))\necho \"\$CERTBOT_DOMAIN \$CERTBOT_VALIDATION\" >> /root/acme/challenges\nfor i in \$(seq 1 100); do [ -f \"/root/acme/go-\$N\" ] && exit 0; sleep 3; done; exit 1\n";
+        $domains = implode(' ', array_map(fn (string $host) => '-d '.escapeshellarg($host), $names));
+        $options = ($renew ? ' --force-renewal' : '').($staging ? ' --test-cert' : '');
+        $live = "/etc/letsencrypt/live/{$site->domain}/fullchain.pem";
+        $before = trim($this->root($target, "stat -c %Y \$(readlink -f {$live}) 2> /dev/null || echo 0"));
 
         $this->root($target, "rm -rf /root/acme && mkdir -p /root/acme && cat > /root/acme/auth.sh <<'HOOK'\n{$hook}HOOK\nchmod +x /root/acme/auth.sh\n"
-            ."nohup certbot certonly --manual --preferred-challenges dns --manual-auth-hook /root/acme/auth.sh {$domains} --cert-name {$site->domain} --agree-tos --register-unsafely-without-email --non-interactive > /root/acme/certbot.log 2>&1 &\nsleep 1");
+            ."nohup certbot certonly --manual --preferred-challenges dns --manual-auth-hook /root/acme/auth.sh {$domains} --cert-name {$site->domain}{$options} --agree-tos --register-unsafely-without-email --non-interactive > /root/acme/certbot.log 2>&1 &\nsleep 1");
 
         $created = [];
 
         try {
-            foreach ($site->hostnames() as $index => $host) {
+            foreach ($names as $index => $host) {
                 $line = retry(20, function () use ($target, $index) {
                     $line = trim($this->root($target, 'sed -n '.($index + 1).'p /root/acme/challenges 2>/dev/null || true'));
 
-                    return $line !== '' ? $line : throw new RuntimeException('Let\'s Encrypt did not ask for the DNS challenge.');
+                    return $line !== '' ? $line : throw new RuntimeException('Let\'s Encrypt did not ask for the DNS challenge: '.Str::limit($this->root($target, 'tail -n 4 /root/acme/certbot.log 2> /dev/null || true'), 300));
                 }, 3000);
 
                 [$domain, $value] = explode(' ', $line, 2);
                 $provider = DnsRecord::query()->where('fqdn', $site->domain)->get()->first(fn (DnsRecord $record) => Dns::isAuthoritative($record->provider, $record->zone_domain))?->provider
-                    ?? throw new StepBlocked("No connected DNS provider serves {$site->domain}, so no certificate can be issued before DNS is switched.");
+                    ?? throw new StepBlocked("No connected DNS provider serves {$site->domain}, so no certificate can be issued through DNS.");
                 $client = Dns::client(Provider::from($provider));
                 $created[] = [$client, $client->addTxtRecord("_acme-challenge.{$domain}", $value)];
 
                 Sleep::for(45)->seconds();
-                $this->root($target, "touch /root/acme/go-{$domain}");
+                $this->root($target, 'touch /root/acme/go-'.($index + 1));
             }
 
-            retry(20, fn () => trim($this->root($target, "[ -f /etc/letsencrypt/live/{$site->domain}/fullchain.pem ] && echo yes || echo no")) === 'yes'
+            retry(20, fn () => (int) trim($this->root($target, "stat -c %Y \$(readlink -f {$live}) 2> /dev/null || echo 0")) > (int) $before
                 ? true
                 : throw new RuntimeException('Let\'s Encrypt did not issue the certificate: '.Str::limit($this->root($target, 'tail -5 /root/acme/certbot.log'), 300)), 5000);
         } finally {
@@ -514,8 +613,6 @@ class VitoSiteSetup
 
             $this->root($target, 'rm -rf /root/acme');
         }
-
-        return 'A Let\'s Encrypt certificate was issued through a DNS challenge, before DNS points at the server.';
     }
 
     /**
@@ -542,6 +639,10 @@ class VitoSiteSetup
             return [$carried, 'The certificate the site had on its old server is in place'.($old ? ', valid until '.$old['expires']->toFormattedDateString() : '').'.'];
         }
 
+        if ($old === null && $this->wildcard($site)) {
+            throw new StepBlocked("{$site->domain} answers for every name below it, and the certificate for that is not in the configuration backup of {$source->name} or no longer valid. Such a certificate is only issued through DNS: `php artisan migrator:certificate {$site->domain}` once the site is created on {$target->name}.");
+        }
+
         if ($old === null) {
             return [$live, $this->ensureCertificateOverHttp($site, $target, $path)];
         }
@@ -559,6 +660,10 @@ class VitoSiteSetup
      */
     private function replaceCarriedOverCertificate(Site $site, Server $target, string $path): ?string
     {
+        if ($this->wildcard($site)) {
+            return $this->wildcardLine($site, $target, self::CARRIED_OVER."/{$site->domain}");
+        }
+
         $domains = implode(' ', array_map(fn (string $host) => "-d {$host}", $this->certificateNames($site, $target)));
         $live = "/etc/letsencrypt/live/{$site->domain}";
         $carried = self::CARRIED_OVER."/{$site->domain}";
@@ -622,8 +727,12 @@ class VitoSiteSetup
         $denied = collect([self::DENIED, ...($routing['deny'] ?? [])])->unique()
             ->map(fn (string $location) => "    location {$location} { deny all; }")->implode("\n");
 
-        $aliases = implode(' ', $site->additional_domains ?? []);
-        $all = implode(' ', $site->hostnames());
+        // A site that answers for every name below its domain does so for its additional names there too.
+        $wildcard = $this->wildcard($site);
+        $outside = array_values(array_filter($site->additional_domains ?? [], fn (string $host) => ! ($wildcard && str_ends_with($host, ".{$site->domain}"))));
+        $aliases = implode(' ', $outside);
+        $main = $wildcard ? ".{$site->domain}" : $site->domain;
+        $all = implode(' ', $wildcard ? [$main, ...$outside] : $site->hostnames());
         $certificates ??= "/etc/letsencrypt/live/{$site->domain}";
         $ssl = "ssl_certificate {$certificates}/fullchain.pem;\n    ssl_certificate_key {$certificates}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;";
         $bodySize = strtolower((string) ($probe['ini']['post_max_size'] ?? '64M'));
@@ -681,7 +790,7 @@ class VitoSiteSetup
             listen 443 ssl;
             listen [::]:443 ssl;
             http2 on;
-            server_name {$site->domain};
+            server_name {$main};
             root {$path};
             index {$index};
             charset utf-8;
@@ -735,10 +844,18 @@ class VitoSiteSetup
      */
     private function proxyVhost(Site $site, string $path, array $proxied, string $certificates): string
     {
-        $all = implode(' ', $site->hostnames());
-        $served = implode(' ', [$site->domain, ...$proxied['served']]);
-        $redirected = implode(' ', array_values(array_diff($site->additional_domains ?? [], $proxied['served'])));
+        $wildcard = $this->wildcard($site);
+        $extra = $proxied['extra'] ?? [];
+        $own = array_merge(...array_column($extra, 'names'), ...[[]]);
+        // A site that answers for every name below its domain does so for its additional names too, as before.
+        $below = fn (string $host): bool => $wildcard && str_ends_with($host, ".{$site->domain}");
+        $all = implode(' ', array_values(array_unique([...($wildcard ? [".{$site->domain}"] : []), ...array_filter($site->hostnames(), fn (string $host) => ! $below($host) && ! ($wildcard && $host === $site->domain)), ...array_filter($own, fn (string $host) => ! $below($host))])));
+        $served = implode(' ', [$wildcard ? ".{$site->domain}" : $site->domain, ...array_filter($proxied['served'], fn (string $host) => ! $below($host))]);
+        $redirected = implode(' ', array_values(array_filter(array_diff($site->additional_domains ?? [], $proxied['served'], $own), fn (string $host) => ! $below($host))));
         $ssl = "ssl_certificate {$certificates}/fullchain.pem;\n    ssl_certificate_key {$certificates}/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;";
+
+        // Servers the old file held beside the one of the site: a redirect of one name, a socket server.
+        $extraServers = collect($extra)->map(fn (array $block) => "\nserver {\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    http2 on;\n    server_name ".implode(' ', $block['names']).";\n    {$ssl}\n\n    location ^~ /.well-known/acme-challenge/ { root {$path}; allow all; try_files \$uri =404; }\n\n{$block['body']}\n}\n")->implode('');
         $verification = 'location ^~ /.well-known/vito/ { allow all; auth_basic off; default_type text/plain; add_header Cache-Control "no-store" always; alias '.self::VERIFY.'/; try_files $uri =404; }';
         // Not indented: a rule can hold a string of several lines that has to match a response exactly.
         $body = $proxied['body'];
@@ -787,6 +904,7 @@ class VitoSiteSetup
             # From here on: as the vhost of the old server had it.
         {$body}
         }
+        {$extraServers}
         NGX;
     }
 
@@ -873,6 +991,11 @@ class VitoSiteSetup
      */
     public function certificateNames(Site $site, Server $target): array
     {
+        // One certificate for every name below the domain; no single name has to lead here for it.
+        if ($this->wildcard($site)) {
+            return [$site->domain, "*.{$site->domain}", ...array_values(array_filter($site->additional_domains ?? [], fn (string $host) => ! str_ends_with($host, ".{$site->domain}")))];
+        }
+
         return array_values(array_filter($site->hostnames(), function (string $host) use ($site, $target): bool {
             if ($host === $site->domain) {
                 return true;
@@ -891,6 +1014,70 @@ class VitoSiteSetup
     protected function addressesOf(string $host): array
     {
         return rescue(fn () => gethostbynamel($host.'.') ?: [], [], report: false);
+    }
+
+    /**
+     * Whether the site answers for every name below its domain.
+     */
+    public function wildcard(Site $site): bool
+    {
+        return SetupItem::query()->where('site_id', $site->id)->where('key', 'wildcards')->exists();
+    }
+
+    /**
+     * What to know about the certificate of a site that answers for every name below its domain. Let's Encrypt
+     * issues such a certificate only through DNS, so it is not asked for by the web server.
+     */
+    private function wildcardLine(Site $site, Server $target, string $certificates): string
+    {
+        $end = trim($this->root($target, "openssl x509 -in {$certificates}/fullchain.pem -noout -enddate 2>/dev/null | cut -d= -f2"));
+        $until = $end !== '' ? Carbon::parse($end)->toFormattedDateString() : 'an unknown date';
+
+        return str_starts_with($certificates, self::CARRIED_OVER)
+            ? "! The certificate for {$site->domain} and every name below it is the one of the old server, valid until {$until}. It does not renew by itself: before then, run `php artisan migrator:certificate {$site->domain}`, which issues a new one through DNS."
+            : "The certificate for {$site->domain} and every name below it is valid until {$until}. It was issued through DNS from this machine and does not renew by itself: run `php artisan migrator:certificate {$site->domain}` before then.";
+    }
+
+    /**
+     * A PHP-FPM pool somebody made on the old server beside the pool of the panel, for a part of a site that runs
+     * with settings of its own. It listens where it did, so the vhost finds it; it runs as the user that owns the
+     * code it serves, and the web server of this machine may talk to it.
+     *
+     * @param  array<string, string>  $paths
+     * @param  list<array{directory: string, paths: array<string, string>, socket: string, user: string}>  $neighbours
+     */
+    private function carryPool(Server $source, Server $target, string $socket, ?string $directory, array $paths, array $neighbours, string $user, string $php): string
+    {
+        $pool = ConfigBackup::pool($source, $socket)
+            ?? throw new StepBlocked("The vhost hands requests to a PHP pool of its own at {$socket}, and the file of that pool is not in the configuration backup of {$source->name}: only root can read it there. ".self::poolCommand($source));
+
+        $owner = collect($neighbours)->first(fn (array $neighbour) => $directory !== null && collect($neighbour['paths'])->contains(fn (string $new) => str_starts_with($directory, rtrim($new, '/'))))['user'] ?? $user;
+        $content = str_replace(array_keys($paths), array_values($paths), $pool['content']);
+        $content = (string) preg_replace(['/^(\s*user\s*=\s*).*$/m', '/^(\s*group\s*=\s*).*$/m', '/^(\s*listen\.(?:owner|group)\s*=\s*).*$/m'], ['${1}'.$owner, '${1}'.$owner, '${1}__WEB__'], $content);
+        $file = "/etc/php/{$php}/fpm/pool.d/{$pool['name']}.conf";
+
+        $state = trim($this->root($target, <<<BASH
+        WEB=\$(awk '\$1 == "user" {gsub(";", "", \$2); print \$2; exit}' /etc/nginx/nginx.conf); WEB=\${WEB:-www-data}
+        [ -f {$file} ] && cp -p {$file} {$file}.before
+        ( umask 077; sed "s/__WEB__/\$WEB/" > {$file} ) <<'POOL'
+        {$content}
+        POOL
+        if php-fpm{$php} -t > /dev/null 2>&1; then systemctl reload php{$php}-fpm; rm -f {$file}.before; echo ok; else php-fpm{$php} -t 2>&1 | tail -n 3; rm -f {$file}; [ -f {$file}.before ] && mv {$file}.before {$file}; echo refused; fi
+        BASH));
+
+        return str_ends_with($state, 'ok')
+            ? "PHP: the pool \"{$pool['name']}\" of the old server is in place again. It listens at {$socket} as before and runs as {$owner}, with the settings and the environment it had."
+            : throw new RuntimeException("PHP does not accept the pool \"{$pool['name']}\" of the old server: ".Str::limit($state, 300));
+    }
+
+    /**
+     * The command that makes the pools only root can read on a Forge server readable for the copy.
+     */
+    public static function poolCommand(Server $source): string
+    {
+        $user = TransferScript::loginUser($source->panel);
+
+        return "Run on {$source->name} as {$user}, it asks for the sudo password: `sudo sh -c 'for f in /etc/php/*/fpm/pool.d/*.conf; do install -D -m 600 -o {$user} -g {$user} \"\$f\" \"/home/{$user}/.vito-migrator\$f\"; done'` Then copy the site again.";
     }
 
     private function root(Server $server, string $script): string

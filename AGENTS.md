@@ -67,6 +67,7 @@ instead of asking them to click. Every command answers in JSON.
 | `php artisan migrator:step <id> [--run] [--done] [--reopen] [--confirm=] [--services=]` | Show a step with its commands, run it, or mark it done. |
 | `php artisan migrator:backups <server> [--apply] [--retry-failed] [--native]` | Backups of the sites of a Vito server; `--apply` has every site backed up nightly (files and databases in one archive, taken by the plugin Backup Policies from 0.2.0 on, not by Vito's own backups); `--retry-failed` takes failed ones again. |
 | `php artisan migrator:readable [server]` | What the web server of a Vito server cannot read below the web roots of its sites and would answer "forbidden" for. Read-only. |
+| `php artisan migrator:certificate <domain> [--drop-delegation] [--staging]` | Issue the certificate of a site on Vito again through DNS. Needed for a site that answers for every name below its domain; such a certificate does not renew by itself. `--drop-delegation` deletes a CNAME at `_acme-challenge` (Forge's), which is a change of live DNS. |
 | `php artisan migrator:plan:discard` | Discard the plan and its progress. |
 
 Rules that are not optional:
@@ -76,6 +77,11 @@ Rules that are not optional:
   "go ahead with the migration" is not that agreement.
 - **`switch_dns` changes live DNS.** Run it only when the user asked for that site to go live on the new server.
   With a stand-in this holds twice: to the stand-in and back, each only after the site was looked at there.
+- **`hand_over_state` stops the site on the server it left** (maintenance mode there) and moves its queues. Run it
+  only after `switch_dns` of that site went through and the site answers on the new server; it belongs to that switch.
+  While it answers "waiting" a job is still being worked on: run it again, do not mark it done.
+- **`migrator:certificate --drop-delegation`** deletes a DNS record somebody else renews certificates through. Only on
+  the user's word.
 - **Do not take setup on by hand (`--take-on`) on your own.** It tells the tool that a person will recreate the setup
   manually. Report the open items and let the user decide, or add support for the setup in `App\Services\SetupAudit`
   and the step that should carry it over.

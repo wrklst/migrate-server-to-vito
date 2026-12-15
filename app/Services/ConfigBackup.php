@@ -223,18 +223,136 @@ class ConfigBackup
             return null;
         }
 
-        $body = (string) preg_replace([
-            '/^[ \t]*include\s+forge-conf\/[^;]*;[ \t]*\n?/m',
-            '/^[ \t]*(access_log|error_log|index|root|server_tokens)\s[^;]*;[ \t]*\n?/m',
-            // How TLS is spoken is said once, by the new vhost; Forge's lines name files the new server does not have.
-            '/^[ \t]*ssl_\w+\s[^;]*;[ \t]*\n?/m',
-            '/^[ \t]*location\s+~\s+\/\\\.\(\?!well-known\)\.\*\s*\{[^}]*\}[ \t]*\n?/m',
-        ], '', $body);
+        // What Forge keeps for the site in a directory of files that are read into the server block: somebody put
+        // rules there too. They are said outright, where the line that read them stood.
+        $entries = null;
+        $inline = function (string $text) use ($path, $read, &$entries): string {
+            return (string) preg_replace_callback('/^[ \t]*include\s+(forge-conf\/\d+\/server)\/\*;[ \t]*\n?/m', function (array $found) use ($path, $read, &$entries): string {
+                $entries ??= array_filter(explode("\n", Process::run(['tar', '-tzf', $path])->output()));
+
+                return collect($entries)->filter(fn (string $entry) => str_starts_with($entry, "./etc/nginx/{$found[1]}/") && ! str_ends_with($entry, '/'))->sort()
+                    ->map(fn (string $entry) => trim($read(substr($entry, strlen('./etc/nginx/')))))->filter()->map(fn (string $rules) => $rules."\n")->implode('');
+            }, $text);
+        };
+
+        // A file that holds whole server blocks, written by hand: the one that answers for the site is its vhost,
+        // the others answer for names of their own (a redirect, a socket server) and are kept beside it.
+        $extra = [];
+
+        if (preg_match('/^[ \t]*server\s*\{/m', self::withoutComments($body)) === 1) {
+            $blocks = collect(self::serverBlocks(self::withoutComments($body)))->filter(fn (array $block) => $block['tls']);
+            $main = $blocks->first(fn (array $block) => array_intersect($block['names'], [$site->domain, ".{$site->domain}", "*.{$site->domain}"]) !== []) ?? $blocks->first(fn (array $block) => str_contains($block['body'], 'fastcgi_pass'));
+
+            if ($main === null) {
+                return null;
+            }
+
+            $body = $main['body'];
+            $extra = $blocks->reject(fn (array $block) => $block === $main)->map(fn (array $block) => ['names' => $block['names'], 'body' => self::bare($inline($block['body']))])->values()->all();
+        }
 
         return [
-            'body' => trim($body),
+            'body' => self::bare($inline($body)),
             'served' => array_values(array_filter($site->additional_domains ?? [], fn (string $alias) => $included($read("sites-available/{$alias}")) === $file)),
+            'extra' => $extra,
         ];
+    }
+
+    /**
+     * The body of a server block without what the new vhost says itself: where it listens and for whom, how TLS
+     * is spoken, where the logs go, and the rule that closes hidden files.
+     */
+    private static function bare(string $body): string
+    {
+        $body = (string) preg_replace('/^[ \t]*location\s+~\s+\/\\\.\(\?!well-known\)\.\*\s*\{[^}]*\}[ \t]*\n?/m', '', $body);
+        $depth = 0;
+        $kept = [];
+
+        // Only what the server block says for itself: a location keeps its own directory and its own log.
+        foreach (explode("\n", $body) as $line) {
+            $own = $depth === 0 && preg_match('/^[ \t]*(?:include\s+forge-conf\/[^;]*|(?:access_log|error_log|index|root|server_tokens|listen|server_name|http2|ssl_\w+)\s[^;]*);[ \t]*(?:#.*)?$/', $line) === 1;
+            $code = self::withoutComments($line);
+            $depth = max(0, $depth + substr_count($code, '{') - substr_count($code, '}'));
+
+            if (! $own) {
+                $kept[] = $line;
+            }
+        }
+
+        return trim(implode("\n", $kept));
+    }
+
+    /**
+     * A configuration without its comments. A `#` inside quotes is none.
+     */
+    public static function withoutComments(string $text): string
+    {
+        return implode("\n", array_map(function (string $line): string {
+            $quote = null;
+
+            for ($i = 0, $length = strlen($line); $i < $length; $i++) {
+                $char = $line[$i];
+
+                if ($quote !== null) {
+                    $quote = $char === $quote && $line[$i - 1] !== '\\' ? null : $quote;
+                } elseif ($char === '"' || $char === "'") {
+                    $quote = $char;
+                } elseif ($char === '#' && ($i === 0 || ctype_space($line[$i - 1]))) {
+                    return rtrim(substr($line, 0, $i));
+                }
+            }
+
+            return $line;
+        }, explode("\n", $text)));
+    }
+
+    /**
+     * The server blocks of a configuration, each with the names it answers for.
+     *
+     * @return list<array{names: list<string>, tls: bool, body: string}>
+     */
+    public static function serverBlocks(string $text): array
+    {
+        $blocks = [];
+        $offset = 0;
+
+        while (preg_match('/^[ \t]*server\s*\{/m', $text, $found, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $open = $found[0][1] + strlen($found[0][0]) - 1;
+            $end = self::closing($text, $open);
+
+            if ($end === null) {
+                break;
+            }
+
+            $body = substr($text, $open + 1, $end - $open - 1);
+            preg_match('/^[ \t]*server_name\s+([^;]+);/m', $body, $names);
+            $blocks[] = [
+                'names' => preg_split('/\s+/', trim($names[1] ?? ''), -1, PREG_SPLIT_NO_EMPTY) ?: [],
+                'tls' => preg_match('/^[ \t]*listen\s[^;]*\bssl\b/m', $body) === 1,
+                'body' => $body,
+            ];
+            $offset = $end + 1;
+        }
+
+        return $blocks;
+    }
+
+    /**
+     * Where the block that opens at the given brace ends.
+     */
+    private static function closing(string $text, int $open): ?int
+    {
+        $depth = 0;
+
+        for ($i = $open, $length = strlen($text); $i < $length; $i++) {
+            $depth += $text[$i] === '{' ? 1 : ($text[$i] === '}' ? -1 : 0);
+
+            if ($depth === 0) {
+                return $i;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -242,11 +360,15 @@ class ConfigBackup
      * body is taken over and made to fit the new server: PHP goes to the pool of the site, what Forge's own include
      * set is said outright, paths name where things are now, and locations that are no longer needed are left out.
      *
+     * A location that answers from the directory of another site of the server runs the PHP of that site: it goes
+     * to the pool of that site. A pool somebody made beside the one of the panel keeps its socket.
+     *
      * @param  array<string, string>  $paths  Old path => new path, the longest first.
      * @param  list<string>  $omit  A location that holds one of these strings is left out.
-     * @return array{body: string, served: list<string>, omitted: list<string>}|null
+     * @param  array<string, string>  $neighbours  Old directory of another site of the server => the socket of its pool on Vito.
+     * @return array{body: string, served: list<string>, omitted: list<string>, extra: list<array{names: list<string>, body: string}>, sockets: list<string>}|null
      */
-    public static function custom(Server $server, Site $site, string $socket, array $paths, array $omit = []): ?array
+    public static function custom(Server $server, Site $site, string $socket, array $paths, array $omit = [], array $neighbours = []): ?array
     {
         $vhost = self::proxied($server, $site, proxyOnly: false);
 
@@ -256,21 +378,111 @@ class ConfigBackup
 
         [$body, $omitted] = self::withoutLocations($vhost['body'], $omit);
 
-        $forgeDefaults = preg_match('/^[ \t]*include\s+forge_fastcgi_defaults;/m', $body) === 1;
-        $body = (string) preg_replace('/^[ \t]*include\s+forge_fastcgi_defaults;[ \t]*\n?/m', '', $body);
-        $body = (string) preg_replace('/fastcgi_pass\s+unix:[^;]+;/', "fastcgi_pass unix:{$socket};", $body);
+        $fit = function (string $body) use ($socket, $paths, $neighbours): string {
+            // What Forge's own file of defaults set is said where the file was read.
+            $body = (string) preg_replace('/^([ \t]*)include\s+forge_fastcgi_defaults;[ \t]*$/m', '$1fastcgi_buffers 32 32k;'."\n".'$1fastcgi_buffer_size 64k;', $body);
+            $body = self::withSockets($body, $socket, $neighbours);
 
-        // Forge's fastcgi_params names the script; the one of a stock web server does not.
-        if (! str_contains($body, 'SCRIPT_FILENAME')) {
-            $said = '    fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;'."\n".'    fastcgi_param DOCUMENT_ROOT $realpath_root;'
-                .($forgeDefaults ? "\n".'    fastcgi_buffers 32 32k;'."\n".'    fastcgi_buffer_size 64k;' : '');
-            $body = (string) preg_replace('/^([ \t]*)include\s+fastcgi_params;[ \t]*$/m', '$0'."\n".$said, $body);
-        }
+            // Forge's fastcgi_params names the script and keeps a header of the request from becoming a proxy
+            // setting; the one of a stock web server does neither. A location that names the script itself keeps
+            // what it says.
+            $body = (string) preg_replace_callback('/^([ \t]*)include\s+fastcgi_params;[ \t]*$/m', function (array $found) use ($body): string {
+                $rest = substr($body, $found[0][1] + strlen($found[0][0]));
+                $block = substr($rest, 0, (int) (strpos($rest, '}') ?: strlen($rest)));
+                $said = collect(['SCRIPT_FILENAME' => '$realpath_root$fastcgi_script_name', 'DOCUMENT_ROOT' => '$realpath_root', 'HTTP_PROXY' => '""'])
+                    ->reject(fn (string $value, string $name) => preg_match('/fastcgi_param\s+'.$name.'\s/', $block) === 1)
+                    ->map(fn (string $value, string $name) => "{$found[1][0]}fastcgi_param {$name} {$value};")->implode("\n");
+
+                return $found[0][0].($said !== '' ? "\n".$said : '');
+            }, $body, flags: PREG_OFFSET_CAPTURE);
+
+            return str_replace(array_keys($paths), array_values($paths), $body);
+        };
+
+        $body = $fit($body);
 
         // The directory index is taken out of a vhost that only passes requests on; a PHP site needs it.
         $body = "index index.html index.htm index.php;\ncharset utf-8;\n".preg_replace('/^[ \t]*charset\s[^;]*;[ \t]*\n?/m', '', $body);
+        $extra = array_map(fn (array $block) => ['names' => $block['names'], 'body' => trim($fit($block['body']))], $vhost['extra']);
 
-        return ['body' => trim(str_replace(array_keys($paths), array_values($paths), $body)), 'served' => $vhost['served'], 'omitted' => $omitted];
+        // Pools somebody made beside the one of the panel, each with the directory its first location answers from.
+        $sockets = [];
+        $everything = $body."\n".implode("\n", array_column($extra, 'body'));
+        preg_match_all('#fastcgi_pass\s+unix:([^;\s]+);#', $everything, $named, PREG_OFFSET_CAPTURE);
+
+        foreach ($named[1] as [$other, $position]) {
+            if ($other === $socket || in_array($other, $neighbours, true) || isset($sockets[$other])) {
+                continue;
+            }
+
+            $before = substr($everything, 0, $position);
+            $block = substr($everything, (int) strrpos($before, 'location'), 2000);
+            $sockets[$other] = preg_match('/^[ \t]*root\s+([^;\s]+)/m', substr($block, 0, (int) (strpos($block, '}') ?: strlen($block))), $root) === 1 ? $root[1] : null;
+        }
+
+        return ['body' => trim($body), 'served' => $vhost['served'], 'omitted' => $omitted, 'extra' => $extra, 'sockets' => $sockets];
+    }
+
+    /**
+     * The PHP-FPM pool that listens on a socket, from the backup: one somebody made beside the pool of the panel.
+     *
+     * @return array{name: string, content: string}|null
+     */
+    public static function pool(Server $server, string $socket): ?array
+    {
+        $path = self::path($server);
+
+        if (! is_file($path)) {
+            return null;
+        }
+
+        $normal = fn (string $named): string => (string) preg_replace('#^/var/run/#', '/run/', trim($named));
+
+        foreach (array_filter(explode("\n", Process::run(['tar', '-tzf', $path])->output())) as $entry) {
+            if (preg_match('#^\./etc/php/[\d.]+/fpm/pool\.d/[^/]+\.conf$#', $entry) !== 1) {
+                continue;
+            }
+
+            $content = Process::run(['tar', '-xzOf', $path, $entry])->output();
+
+            if (preg_match('/^\s*listen\s*=\s*(\S+)/m', $content, $listen) === 1 && $normal($listen[1]) === $normal($socket)) {
+                return ['name' => preg_match('/^\s*\[([A-Za-z0-9_.-]+)\]/m', $content, $name) === 1 ? $name[1] : basename($entry, '.conf'), 'content' => $content];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Point PHP at the pools of the new server. The one pool of the old panel becomes the pool of the site, or,
+     * in a location that answers from the directory of another site, the pool of that site.
+     *
+     * @param  array<string, string>  $neighbours
+     */
+    public static function withSockets(string $body, string $socket, array $neighbours): string
+    {
+        $panel = '#fastcgi_pass\s+unix:/(?:var/)?run/php/php(?:\d+\.\d+)?-fpm\.sock;#';
+        $offset = 0;
+
+        while ($neighbours !== [] && preg_match('/^[ \t]*location\s+[^{]+?\s*\{/m', $body, $found, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $start = $found[0][1];
+            $end = self::closing($body, $start + strlen($found[0][0]) - 1);
+
+            if ($end === null) {
+                break;
+            }
+
+            $block = substr($body, $start, $end - $start + 1);
+            $other = preg_match('/^[ \t]*root\s+([^;\s]+)/m', $block, $root) === 1
+                ? collect($neighbours)->first(fn (string $theirs, string $directory) => $root[1] === $directory || str_starts_with($root[1], "{$directory}/"))
+                : null;
+
+            $fitted = $other === null ? $block : (string) preg_replace($panel, "fastcgi_pass unix:{$other};", $block);
+            $body = substr($body, 0, $start).$fitted.substr($body, $end + 1);
+            $offset = $start + strlen($fitted);
+        }
+
+        return (string) preg_replace($panel, "fastcgi_pass unix:{$socket};", $body);
     }
 
     /**
@@ -344,7 +556,10 @@ class ConfigBackup
         $expires = Carbon::createFromTimestamp($parsed['validTo_time_t']);
         $names = array_map(fn (string $name) => Str::after(trim($name), 'DNS:'), explode(',', $parsed['extensions']['subjectAltName'] ?? ''));
 
-        if ($expires->lt(now()->addDays(3)) || array_diff($hostnames ?? $site->hostnames(), $names) !== []) {
+        // A name is covered when the certificate names it, or every name one level below its parent.
+        $covered = fn (string $host): bool => in_array($host, $names, true) || (! str_starts_with($host, '*.') && in_array('*.'.Str::after($host, '.'), $names, true));
+
+        if ($expires->lt(now()->addDays(3)) || ! collect($hostnames ?? $site->hostnames())->every($covered)) {
             return null;
         }
 

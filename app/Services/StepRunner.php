@@ -88,6 +88,7 @@ class StepRunner
                 StepType::SyncBack => $this->syncBack($step),
                 StepType::ReplicateDatabase => $this->replicateDatabase($step),
                 StepType::SwitchDatabase => $this->switchDatabase($step),
+                StepType::HandOverState => $this->handOverState($step),
                 default => throw new StepBlocked('This step is done by hand. Mark it as done once you finished it.'),
             };
 
@@ -327,7 +328,7 @@ class StepRunner
             ? ($this->captureOf($step)?->metaValue('probe') ?? throw new StepBlocked("The settings {$step->site->domain} ran with were not recorded before its server was rebuilt."))
             : null;
 
-        $lines = app(VitoSiteSetup::class)->configure($step->site, $step->sourceServer, $step->targetServer, $this->servedFrom($step, $created), $probe, $inPlace);
+        $lines = app(VitoSiteSetup::class)->configure($step->site, $step->sourceServer, $step->targetServer, $this->servedFrom($step, $created), $probe, $inPlace, $this->neighbours($step));
 
         $step->mergeMeta(['configured' => true]);
 
@@ -490,15 +491,32 @@ class StepRunner
         // Between a stand-in and the server it stands in for, both answer for the site for a moment. A job that
         // is being worked on would finish where nobody asks for it any more, so DNS waits until none is, and
         // what the site has written so far is on the other server before the first request arrives there.
+        // Where the plan hands the jobs of the site over afterwards, DNS does not wait for them: an application that
+        // is always busy would never move. Who is signed in stays signed in: the sessions go ahead.
+        $state = $leg !== null && $step->sibling(StepType::HandOverState) !== null ? $this->stateOf($step) : null;
+        $handsOver = $state !== null;
+
         if ($leg !== null) {
-            $busy = rescue(fn () => $this->pendingJobs($step, $leg), null, report: false);
+            $busy = $handsOver ? 0 : rescue(fn () => $this->pendingJobs($step, $leg), null, report: false);
 
             if ($busy > 0) {
                 throw new StepNotReady("{$busy} ".Str::plural('job', $busy)." of {$site->domain} ".($busy === 1 ? 'is' : 'are')." waiting or being worked on on {$source->name}. DNS was not touched. Run this step again in a moment.");
             }
 
             $this->handOver($step, $leg);
+
+            if ($state !== null && ($sessions = array_values(array_filter($state['selection'], fn (array $part) => $part['sessions']))) !== []) {
+                $copied = app(LocalState::class)->copy($source, $state['panel'], $target, $sessions, everything: false, keep: false, password: $state['password']);
+                $lines[] = number_format($copied['keys']).' sessions and other short-lived entries of the site went ahead to '.$target->name.': who is signed in stays signed in.';
+            }
         }
+
+        // A site that answers for every name below its domain: every record of the zone that leads to its server
+        // and belongs to no other site is one of its names.
+        $wildcard = app(VitoSiteSetup::class)->wildcard($site);
+        $others = $wildcard ? Site::query()->where('id', '!=', $site->id)->get()->flatMap(fn (Site $other) => $other->hostnames())->all() : [];
+        $below = fn (array $record): bool => $wildcard && str_ends_with($record['fqdn'], ".{$site->domain}") && ! in_array($record['fqdn'], $others, true)
+            && (($record['type'] === 'A' && $record['value'] === $source->ip_address) || ($record['type'] === 'AAAA' && $source->ownsIpv6($record['value'])));
 
         $records = collect(Dns::clients())->flatMap(fn (DnsClient $client, string $provider) => array_map(
             fn (array $record) => [...$record, 'provider' => $provider, 'client' => $client],
@@ -506,7 +524,7 @@ class StepRunner
         ));
 
         foreach ($records as $record) {
-            if (! in_array($record['fqdn'], $site->hostnames(), true)) {
+            if (! in_array($record['fqdn'], $site->hostnames(), true) && ! $below($record)) {
                 continue;
             }
 
@@ -542,6 +560,19 @@ class StepRunner
         if ($leg !== null) {
             // Whoever still had the old address for a second may have started a job there: its result follows.
             $lines[] = rescue(fn () => $this->handOver($step, $leg, 180), '! What the site wrote on '.$source->name.' in its last minutes could not be handed over. Compare the storage directories by hand.', report: false);
+
+            // Who signed in on the old address in those minutes is known here too; what is here already stays.
+            if ($state !== null && ($sessions = array_values(array_filter($state['selection'], fn (array $part) => $part['sessions']))) !== []) {
+                $lines[] = rescue(function () use ($source, $target, $state, $sessions) {
+                    $copied = app(LocalState::class)->copy($source, $state['panel'], $target, $sessions, everything: false, keep: true, password: $state['password']);
+
+                    return 'Sessions that began on '.$source->name.' in those minutes followed ('.number_format($copied['keys']).' entries looked at, none that is here already was replaced).';
+                }, '! The sessions that began on '.$source->name.' after the switch could not be handed over; those visitors sign in again.', report: false);
+            }
+
+            if ($handsOver) {
+                $lines[] = "{$source->name} still runs the site for whoever has its old address, with its scheduler and its workers. The next step stops it there and brings its waiting jobs here.";
+            }
         }
 
         return implode("\n", array_filter($lines));
@@ -825,6 +856,149 @@ class StepRunner
     }
 
     /**
+     * The other sites of the old server that are on the target of this step already, for a vhost that answers
+     * from their directories: where those are now, and the pool that runs their PHP.
+     *
+     * @return list<array{directory: string, paths: array<string, string>, socket: string, user: string}>
+     */
+    private function neighbours(MigrationStep $step): array
+    {
+        $php = VitoServices::phpVersion();
+        $panel = $step->source_panel === Panel::Vito ? Panel::Forge : $step->source_panel;
+
+        return MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CreateSite)
+            ->where('target_server_id', $step->target_server_id)->where('site_id', '!=', $step->site_id)->with('site')->get()
+            ->filter(fn (MigrationStep $created) => $created->site !== null && $created->metaValue('remote_id') !== null)
+            ->map(function (MigrationStep $created) use ($php, $panel): array {
+                $site = $created->site;
+                $user = $created->metaValue('user', $site->systemUser()) ?? $site->systemUser();
+                $old = TransferScript::sitePath($panel, $site);
+                $served = (string) ($this->servedFrom($created, $created) ?? TransferScript::sitePath(Panel::Vito, $site));
+                $base = (string) preg_replace('#/'.preg_quote(ReleaseDeployment::DIRECTORY, '#').'/current$#', '', $served);
+
+                return [
+                    'directory' => $old,
+                    'paths' => $base !== $served ? ["{$old}/current" => $served, "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$served}/"],
+                    'socket' => "/run/php/php{$php}-fpm-{$user}.sock",
+                    'user' => $user,
+                ];
+            })->values()->all();
+    }
+
+    /**
+     * Where the site runs on the server it is about to leave, or left.
+     *
+     * @return array{0: Server, 1: Panel, 2: string, 3: string, 4: string} The server, its panel, the directory, the user and the PHP binary.
+     */
+    private function leaving(MigrationStep $step, string $leg): array
+    {
+        $site = $step->site;
+
+        if ($leg === 'out') {
+            return [$step->sourceServer, Panel::Forge, TransferScript::livePath(Panel::Forge, $site), TransferScript::loginUser(Panel::Forge), preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? "php{$site->php_version}" : 'php'];
+        }
+
+        $created = $step->sibling(StepType::CreateSite);
+
+        return [$step->sourceServer, Panel::Vito, (string) $this->servedFrom($step, $created), $created?->metaValue('user', $site->systemUser()) ?? $site->systemUser(), 'php'.VitoServices::phpVersion()];
+    }
+
+    /**
+     * What the application keeps in the Redis of the server it leaves, and which of those keys are its own.
+     *
+     * @return array{facts: array<string, mixed>, selection: list<array{db: int, include: list<string>, exclude: list<string>, sessions: bool}>, panel: Panel, password: ?string}|null Null where the site is no Laravel application.
+     */
+    private function stateOf(MigrationStep $step): ?array
+    {
+        $leg = $this->standInLeg($step);
+        $facts = $this->captureOf($step)?->metaValue('state');
+
+        if ($leg === null || ! is_array($facts)) {
+            return null;
+        }
+
+        $others = MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CaptureSetup)->where('site_id', '!=', $step->site_id)->get()
+            ->map(fn (MigrationStep $capture) => $capture->metaValue('state'))->filter(fn ($state) => is_array($state))->values()->all();
+        [$server, $panel, $path, $user, $php] = $this->leaving($step, $leg);
+        $needsPassword = collect([$facts['session']['redis'] ?? null, $facts['queue']['redis'] ?? null, $facts['horizon']['redis'] ?? null])->contains(fn (?array $redis) => $redis['auth'] ?? false);
+
+        return [
+            'facts' => $facts,
+            'selection' => LocalState::selection($facts, $others),
+            'panel' => $panel,
+            'password' => $needsPassword ? app(LocalState::class)->password($server, $panel, $path, $user, $php) : null,
+        ];
+    }
+
+    /**
+     * After DNS moved: the site still runs on the server it left, for whoever has the old address, and its
+     * scheduler and workers run there beside those of the new server, on the same database. Stop it there, wait
+     * for the jobs it is working on, and bring what waits in its Redis over.
+     */
+    private function handOverState(MigrationStep $step): string
+    {
+        $site = $step->site;
+        $leg = $this->standInLeg($step) ?? throw new StepBlocked('This step belongs to a site that moves between a server and its stand-in.');
+        [$server, $panel, $path, $user, $php] = $this->leaving($step, $leg);
+        $target = $step->targetServer;
+        $state = $this->stateOf($step);
+        $lines = [];
+
+        if ($state === null) {
+            // Not a Laravel application: nothing runs for it but the web server.
+            $handed = rescue(fn () => app(LiveCopy::class)->handOver(...$this->handOverArguments($step, $leg)), null, report: false);
+
+            return "{$site->domain} is no Laravel application: nothing of it runs on {$server->name} beside the web server, and it keeps nothing in Redis there."
+                .($handed === null ? '' : "\nWhat it still wrote into its storage there followed: {$handed} files.");
+        }
+
+        if (($state['facts']['maintenance'] ?? 'file') !== 'file') {
+            throw new StepBlocked("{$site->domain} keeps its maintenance mode in \"{$state['facts']['maintenance']}\", which both servers share: it cannot be stopped on {$server->name} alone. Stop its scheduler and its workers there by hand, then mark this step as done.");
+        }
+
+        $local = app(LocalState::class);
+        $name = $site->domain;
+        $selection = $state['selection'];
+
+        if (! $step->metaValue('stopped')) {
+            $workers = SetupItem::query()->where('site_id', $site->id)->where('key', 'workers')->value('data')['processes'] ?? [];
+            $failed = $local->quiesce($server, $panel, $path, $user, $php, collect($workers)->contains(fn (array $process) => str_contains((string) $process['command'], 'reverb:start')));
+            $step->mergeMeta(['stopped' => now()->toIso8601String(), 'stop_notes' => $failed]);
+            $step->save();
+        }
+
+        $lines[] = "{$site->domain} is stopped on {$server->name}: it answers \"be right back\" there, its scheduler starts nothing and its workers take no new job. `artisan up` in {$path} undoes that."
+            .(($notes = $step->metaValue('stop_notes', [])) ? ' Not done: '.implode('; ', $notes).'.' : '');
+
+        if ($selection === []) {
+            $lines[] = 'It keeps nothing in the Redis of that server that has to follow.';
+        } elseif ($local->handedOver($server, $panel, $selection, $name, $state['password'])) {
+            $lines[] = 'What it kept in Redis there was handed over before.';
+        } else {
+            $busy = $local->reserved($server, $panel, $selection, $state['password']);
+
+            if ($busy > 0) {
+                throw new StepNotReady(implode("\n", $lines)."\n{$busy} ".Str::plural('job', $busy).' '.($busy === 1 ? 'is' : 'are').' still being worked on there. Nothing was handed over yet. Run this step again in a moment.');
+            }
+
+            $copied = $local->copy($server, $panel, $target, $selection, everything: true, keep: true, password: $state['password']);
+
+            if ($copied['errors'] > 0) {
+                throw new RuntimeException("Redis on {$target->name} refused {$copied['errors']} of the commands that bring the keys of {$site->domain} over. Nothing was put aside on {$server->name}; run this step again.");
+            }
+
+            $aside = $local->mark($server, $panel, $selection, $name, $state['password']);
+            $lines[] = number_format($copied['keys']).' keys of the site came over from the Redis of '.$server->name.' (databases '.implode(', ', array_column($selection, 'db')).'): waiting and delayed jobs behind those that wait here, what Horizon knows about them, sessions that were not here yet.'
+                .($copied['skipped'] > 0 ? " {$copied['skipped']} keys of a kind that is not copied (streams) stayed." : '')
+                ." Its {$aside} queues there were put aside under another name, so nothing is worked on twice.";
+        }
+
+        $lines[] = rescue(fn () => 'What it still wrote into its storage there followed: '.app(LiveCopy::class)->handOver(...$this->handOverArguments($step, $leg)).' files.', '! What the site wrote last on '.$server->name.' could not be handed over. Compare the storage directories by hand.', report: false);
+
+        return implode("\n", array_filter($lines));
+    }
+
+    /**
      * On the way back: the site was restored on its rebuilt server as it was when the stand-in took over. Now it
      * gets what the stand-in holds.
      */
@@ -855,6 +1029,18 @@ class StepRunner
      */
     private function handOver(MigrationStep $step, string $leg, int $seconds = 0): ?string
     {
+        $handed = app(LiveCopy::class)->handOver(...[...$this->handOverArguments($step, $leg), $seconds]);
+
+        return $seconds === 0 ? null : 'For three minutes after the switch, what the site still wrote on '.$step->sourceServer->name.' was handed over: '.($handed > 0 ? "{$handed} ".Str::plural('file', $handed).'.' : 'nothing came any more.');
+    }
+
+    /**
+     * Whose storage goes where when a site changes between a server and its stand-in.
+     *
+     * @return array{0: Server, 1: Panel, 2: string, 3: Server, 4: string, 5: string}
+     */
+    private function handOverArguments(MigrationStep $step, string $leg): array
+    {
         $site = $step->site;
         $created = $step->sibling(StepType::CreateSite);
         $user = $created?->metaValue('user', $site->systemUser()) ?? $site->systemUser();
@@ -863,9 +1049,7 @@ class StepRunner
         $onVito = ($released ? $base.'/'.ReleaseDeployment::DIRECTORY.'/shared' : $base).'/storage/app';
         $from = $leg === 'out' ? TransferScript::sitePath(Panel::Forge, $site).'/storage/app' : $onVito;
 
-        $handed = app(LiveCopy::class)->handOver($step->sourceServer, $leg === 'out' ? Panel::Forge : Panel::Vito, $from, $step->targetServer, $onVito, $user, $seconds);
-
-        return $seconds === 0 ? null : 'For three minutes after the switch, what the site still wrote on '.$step->sourceServer->name.' was handed over: '.($handed > 0 ? "{$handed} ".Str::plural('file', $handed).'.' : 'nothing came any more.');
+        return [$step->sourceServer, $leg === 'out' ? Panel::Forge : Panel::Vito, $from, $step->targetServer, $onVito, $user];
     }
 
     /**
@@ -1335,6 +1519,29 @@ class StepRunner
             $step->mergeMeta(['probe' => $probe]);
             $lines[] = 'The vhost holds rules of its own ('.(implode(', ', $custom['locations'] ?? []) ?: 'no own locations').'); they are taken over, with PHP at the pool of the site on Vito.'
                 .(($custom['omit'] ?? []) ? ' Left out as no longer needed: locations that name '.implode(', ', $custom['omit']).'.' : '');
+        }
+
+        // A pool of PHP somebody made beside the one of Forge: its file is needed, and only root reads it there.
+        foreach (SetupItem::query()->where('site_id', $site->id)->where('key', 'php_pool')->value('data')['sockets'] ?? [] as $socket) {
+            $name = preg_quote((string) preg_replace('#^/var/run/#', '/run/', $socket), '#');
+            $readable = Process::timeout(30)->run(app(SiteBackup::class)->sshCommand($server, $user).' '.escapeshellarg('for f in /etc/php/*/fpm/pool.d/*.conf ~/.vito-migrator/etc/php/*/fpm/pool.d/*.conf; do [ -r "$f" ] && grep -lE "^\s*listen\s*=\s*(/var)?'.str_replace('#', '\#', $name).'\s*$" "$f"; done 2> /dev/null | head -n 1'))->output();
+
+            if (trim($readable) === '') {
+                throw new StepBlocked("The vhost of {$site->domain} hands requests to a PHP pool of its own at {$socket}. Its file holds the settings and the environment of that pool, and only root can read it on {$server->name}. ".VitoSiteSetup::poolCommand($server).' Then run this step again.');
+            }
+
+            $lines[] = "A PHP pool of its own listens at {$socket}; its file can be read and is set up on Vito again, running as the user that owns the code it serves.";
+        }
+
+        // What the application keeps in the Redis of this server, which a stand-in does not have.
+        $state = rescue(fn () => app(LocalState::class)->facts($server, Panel::Forge, $live, $user, preg_match('/^\d+\.\d+$/', (string) $site->php_version) === 1 ? "php{$site->php_version}" : 'php'), null, report: false);
+        $step->mergeMeta(['state' => $state]);
+
+        if ($state !== null) {
+            $where = fn (?array $redis, string $driver): string => $redis !== null ? "Redis database {$redis['db']}".(in_array($redis['host'], ['127.0.0.1', 'localhost', '::1'], true) ? ' of this server' : " on {$redis['host']}") : ($driver !== '' ? "the driver \"{$driver}\"" : 'nowhere');
+            $lines[] = 'Laravel application. Sessions: '.$where($state['session']['redis'] ?? null, (string) ($state['session']['driver'] ?? '')).'. Queue: '.$where($state['queue']['redis'] ?? null, (string) ($state['queue']['driver'] ?? '')).'. Cache: '.$where($state['cache']['redis'] ?? null, (string) ($state['cache']['driver'] ?? '')).'.'
+                .(($state['session']['driver'] ?? '') === 'memcached' ? ' ! Sessions in memcached are not handed over to another server: who is signed in signs in again after a move.' : '')
+                .(($state['maintenance'] ?? 'file') !== 'file' ? ' ! Maintenance mode is kept in "'.$state['maintenance'].'", not in a file: it cannot be switched on for one server alone.' : '');
         }
 
         $lines[] = 'Settings in Forge: '.($items->map(fn (SetupItem $item) => SetupAudit::CATALOG[$item->key]['label'] ?? $item->key)->implode(', ') ?: 'nothing beyond the defaults').'.';
@@ -1848,7 +2055,7 @@ class StepRunner
         }
 
         if ($step->source_panel === Panel::Forge) {
-            $extras = [...$extras, ...app(VolumeTransfer::class)->restoreHome($server, $this->sitePaths($server))];
+            $extras = [...$extras, ...app(VolumeTransfer::class)->restoreHome($server, $this->sitePaths($server), $copy?->metaValue('extras')['cron'] ?? [], '/home/'.TransferScript::loginUser($step->source_panel))];
         }
 
         // Tools, zones of the web server with their caches, and the jobs of the old user that belong to no site.

@@ -82,6 +82,7 @@ class ServerProbe
         # AppArmor profiles that belong to no package.
         section SERVICES
         systemctl is-active --quiet memcached 2>/dev/null && echo memcached
+        [ "$(redis-cli CONFIG GET appendonly 2>/dev/null | tail -n 1)" = yes ] && echo redis-appendonly
         section SNAPS
         snap list 2>/dev/null | awk 'NR > 1 {print $1}' || true
         section NPM
@@ -99,6 +100,15 @@ class ServerProbe
         for file in /etc/nginx/forge-conf/*/site.conf; do
             [ -f "$file" ] && echo "$(basename "$(dirname "$file")") $(base64 -w0 "$file" 2>/dev/null)"
         done
+        # What somebody put beside the configuration of the web server, and whether a server turns away unknown names.
+        section WEBFILES
+        for file in /etc/nginx/* /etc/nginx/conf.d/*; do
+            [ -f "$file" ] || continue
+            case "$(basename "$file")" in nginx.conf|dhparams.pem|forge_fastcgi_defaults|gzip.conf) continue;; esac
+            dpkg -S "$file" > /dev/null 2>&1 || echo "${file#/etc/nginx/}"
+        done
+        section CATCHALL
+        grep -lE '^[[:space:]]*return[[:space:]]+444;' /etc/nginx/sites-enabled/* 2>/dev/null | xargs -r grep -lE 'default_server' 2>/dev/null | head -n 1
         section PROXIES
         for file in /etc/nginx/forge-conf/*/site.conf; do
             [ -f "$file" ] || continue
@@ -133,6 +143,7 @@ class ServerProbe
             'tools' => self::tools($sections['TOOLS'] ?? ''),
             'software' => self::software($sections),
             'vhosts' => self::vhosts($sections['VHOSTS'] ?? ''),
+            'web' => array_key_exists('WEBFILES', $sections) ? ['files' => array_values(array_filter(explode("\n", $sections['WEBFILES']))), 'catch_all' => trim($sections['CATCHALL'] ?? '') !== ''] : null,
             'proxies' => collect(explode("\n", $sections['PROXIES'] ?? ''))->filter()->mapWithKeys(function (string $line) {
                 [$id, $target, $php] = array_pad(explode(' ', trim($line), 3), 3, '');
 
@@ -208,6 +219,7 @@ class ServerProbe
 
         return [
             'memcached' => in_array('memcached', $lines('SERVICES'), true),
+            'redis_appendonly' => in_array('redis-appendonly', $lines('SERVICES'), true),
             // What snapd brings itself and what other snaps pull in is not something somebody chose.
             'snaps' => array_values(array_filter($lines('SNAPS'), fn (string $snap) => preg_match('/^[a-z0-9][a-z0-9-]*$/', $snap) === 1
                 && preg_match('/^(snapd|bare|core\d*|gnome-|gtk-common-themes|mesa-|cups$|kf\d|lxd$)/', $snap) !== 1)),
@@ -242,6 +254,8 @@ class ServerProbe
                 'custom' => $own !== [] || preg_match('/^\s*(fastcgi_cache|proxy_|rewrite|return|alias|limit_req|limit_conn|auth_basic|set\s|if\s*\(|sub_filter|merge_slashes|try_files(?!\s+\$uri\s+\$uri\/\s+\/index\.php\?\$query_string;))/m', $body) === 1,
                 'php' => str_contains($body, 'fastcgi_pass'),
                 'locations' => $own,
+                // Pools somebody made beside the one of the panel.
+                'sockets' => array_values(array_unique(array_filter(preg_match_all('#fastcgi_pass\s+unix:([^;\s]+);#', $body, $sockets) > 0 ? $sockets[1] : [], fn (string $socket) => preg_match('#^/(?:var/)?run/php/php(?:\d+\.\d+)?-fpm\.sock$#', $socket) !== 1))),
             ];
         }
 

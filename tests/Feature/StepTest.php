@@ -192,7 +192,7 @@ test('a wordpress site from spinupwp gets its page cache, rules, php settings an
 
     $this->post(route('steps.run', $steps['configure_site']));
 
-    expect($steps['configure_site']->refresh())->status->toBe(StepStatus::Done)->output->toContain('Page cache: 4h')->toContain('XML-RPC blocked')->toContain('pm=static with 20 processes');
+    expect($steps['configure_site']->refresh())->status->toBe(StepStatus::Done)->output->toContain('Page cache: 4h')->toContain('XML-RPC blocked')->toContain('pm=static with up to 20 processes');
 
     // Paths the database still holds of the old server are rewritten to the new directory.
     Process::assertRan(fn ($process) => str_contains((string) $process->input, "search-replace '/sites/a.example/files' '/home/asite/a.example' --all-tables-with-prefix")

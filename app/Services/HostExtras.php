@@ -113,6 +113,7 @@ class HostExtras
         $zones = implode("\n", array_column(self::serverZones($extras['zones']), 'line'));
         $software = $extras['software'] ?? null;
         $memcached = ($software['memcached'] ?? false) ? '1' : '0';
+        $appendOnly = ($software['redis_appendonly'] ?? false) ? '1' : '0';
         $snaps = implode(' ', $software['snaps'] ?? []);
         $npm = collect($software['npm'] ?? [])->map(fn (string $version, string $name) => escapeshellarg($version === '' ? $name : "{$name}@{$version}"))->implode(' ');
         $profiles = implode(' ', array_map('escapeshellarg', $software['apparmor'] ?? []));
@@ -168,6 +169,11 @@ class HostExtras
             [ -f /etc/memcached.conf ] && sed -i -E 's/^-l .*/-l 127.0.0.1/' /etc/memcached.conf
             systemctl enable memcached > /dev/null 2>&1; systemctl restart memcached 2> /dev/null
             systemctl is-active --quiet memcached && echo "SOFT memcached ok" || echo "SOFT memcached failed"
+        fi
+
+        # Redis that wrote every change to disk does so again: queued jobs survive a restart.
+        if [ "{$appendOnly}" = "1" ] && command -v redis-cli > /dev/null 2>&1; then
+            if [ "\$(redis-cli CONFIG GET appendonly 2> /dev/null | tail -n 1)" = yes ] || { redis-cli CONFIG SET appendonly yes > /dev/null 2>&1 && redis-cli CONFIG REWRITE > /dev/null 2>&1; }; then echo "SOFT redis-appendonly ok"; else echo "SOFT redis-appendonly failed"; fi
         fi
 
         # Packages of npm that were installed for everybody, such as the one that drives a browser.

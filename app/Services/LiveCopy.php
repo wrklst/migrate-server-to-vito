@@ -84,6 +84,9 @@ class LiveCopy
         # The archive the vhosts and certificates of the sites are read from, as the rescue system writes it.
         B=\$(mktemp -d); mkdir -p \$B/etc \$B/sites
         cp -a /etc/nginx \$B/etc/nginx 2> /dev/null; rm -rf \$B/etc/nginx/ssl
+        # The pools of PHP: those this user can read, and those somebody with sudo made readable for this copy.
+        for file in /etc/php/*/fpm/pool.d/*.conf; do [ -r "\$file" ] && mkdir -p "\$B\$(dirname "\$file")" && cp "\$file" "\$B\$file"; done
+        [ -d "\$HOME_DIR/.vito-migrator/etc/php" ] && cp -a "\$HOME_DIR/.vito-migrator/etc/php" \$B/etc/ 2> /dev/null
         for domain in {$domains}; do
             mkdir -p "\$B/sites/\$domain"
             for file in .env auth.json; do [ -f "\$HOME_DIR/\$domain/\$file" ] && cp -a "\$HOME_DIR/\$domain/\$file" "\$B/sites/\$domain/"; done

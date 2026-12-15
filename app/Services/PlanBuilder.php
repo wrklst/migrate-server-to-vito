@@ -247,6 +247,7 @@ class PlanBuilder
                         StepType::ConfigureSite,
                         StepType::VerifySite,
                         StepType::SwitchDns,
+                        StepType::HandOverState,
                         StepType::EnableSsl,
                     ], [...$attributes($site, Panel::Vito), 'target_server_id' => $parking->id]);
                 }
@@ -315,8 +316,9 @@ class PlanBuilder
                         StepType::SyncBack,
                         StepType::VerifySite,
                         StepType::SwitchDns,
+                        StepType::HandOverState,
                         StepType::EnableSsl,
-                    ], $attributes($site, Panel::Vito), [StepType::SyncBack->value => $fromStandIn, StepType::SwitchDns->value => $fromStandIn]);
+                    ], $attributes($site, Panel::Vito), [StepType::SyncBack->value => $fromStandIn, StepType::SwitchDns->value => $fromStandIn, StepType::HandOverState->value => $fromStandIn]);
 
                     continue;
                 }

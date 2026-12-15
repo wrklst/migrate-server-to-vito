@@ -39,7 +39,9 @@ class SetupAudit
         'disabled' => ['label' => 'Disabled site', 'outcome' => 'The site is switched off on the old panel; after the move it would be live.'],
         'unknown_database' => ['label' => 'Database unknown', 'outcome' => 'The old panel does not tell which database the site uses. Where a server is rebuilt in place, recording the settings of the site finds it in the configuration of the application.'],
         'zero_downtime' => ['label' => 'Zero-downtime deployments', 'outcome' => 'The site is created in Vito from its repository as a site that is updated in place, and the deploy script is rewritten for that. Deployments are no longer free of downtime unless modern deployment is switched on for the site in Vito.'],
-        'wildcards' => ['label' => 'Wildcard subdomains', 'outcome' => 'Wildcard domains and certificates are not set up in Vito.'],
+        'wildcards' => ['label' => 'Wildcard subdomains', 'outcome' => 'The vhost on Vito answers for every name below the domain, as before, with the certificate the site had; every record of the zone that led to the old server follows the site when DNS is switched. Such a certificate is issued through DNS only and does not renew by itself: `php artisan migrator:certificate <domain>` issues a new one.'],
+        'php_pool' => ['label' => 'PHP pool of its own', 'outcome' => 'A PHP-FPM pool somebody made beside the one of the panel is set up on Vito again, at the same socket, with its settings and environment, running as the user that owns the code it serves. On a Forge server only root can read its file: the plan asks for one command with sudo that makes it readable for the copy.'],
+        'web_server_extras' => ['label' => 'Web server: files and servers of its own', 'outcome' => 'Files somebody put beside the configuration of the web server (lists of addresses, maps, settings for every site) are put on the new server again, and a server that turns away requests for names no site answers for is written again.'],
         'runtime' => ['label' => 'Non-PHP application', 'outcome' => 'The site is created as a PHP site, which does not run this kind of application.'],
         'maintenance' => ['label' => 'Maintenance mode', 'outcome' => 'The site is in maintenance mode on the old panel.'],
         'background_processes' => ['label' => 'Background processes without a site', 'outcome' => 'Processes that do not run in the directory of a site on the same server are not recreated: they belong to a site that lives elsewhere, or to software that was installed by hand.'],
@@ -207,7 +209,7 @@ class SetupAudit
         }
 
         if ($data['wildcards'] ?? false) {
-            $items[] = $this->item('wildcards', SetupSupport::Unsupported, "*.{$site->domain}");
+            $items[] = $this->item('wildcards', SetupSupport::Automatic, "*.{$site->domain}");
         }
 
         if (in_array($data['app_type'] ?? null, ['Next.js', 'Nuxt.js', 'Minecraft'], true)) {
@@ -232,7 +234,7 @@ class SetupAudit
 
         // What the server itself told. Where it did not answer this time, what it told before stays.
         if (array_key_exists('host', $extras) && $extras['host'] === null) {
-            foreach (SetupItem::query()->where('site_id', $site->id)->whereIn('key', ['docker_app', 'reverse_proxy', 'custom_vhost'])->get() as $kept) {
+            foreach (SetupItem::query()->where('site_id', $site->id)->whereIn('key', ['docker_app', 'reverse_proxy', 'custom_vhost', 'php_pool'])->get() as $kept) {
                 $items[] = $this->item($kept->key, $kept->support, $kept->detail, $kept->data);
             }
         } elseif (($host = $extras['host'] ?? null) !== null) {
@@ -252,6 +254,10 @@ class SetupAudit
                 $omit = SetupItem::query()->where('site_id', $site->id)->where('key', 'custom_vhost')->value('data')['omit'] ?? [];
                 $items[] = $this->item('custom_vhost', SetupSupport::Automatic, trim('Own locations: '.(implode(', ', $vhost['locations']) ?: 'none').'.'
                     .($omit ? "\nLeft out, no longer needed: locations that name ".implode(', ', $omit).'.' : '')), ['locations' => $vhost['locations'], 'omit' => $omit]);
+            }
+
+            if (($vhost['sockets'] ?? []) !== []) {
+                $items[] = $this->item('php_pool', SetupSupport::Automatic, implode("\n", $vhost['sockets']), ['sockets' => $vhost['sockets']]);
             }
 
             if (($proxy = $host['proxies'][(string) $site->forge_id] ?? null) !== null && ! (($vhost['custom'] ?? false) && $proxy['php'])) {
@@ -319,7 +325,7 @@ class SetupAudit
         if ($host === null) {
             $kept = SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['inspected', 'docker', 'inbound_mail'])->get();
 
-            $kept = $kept->merge(SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['user_cron', 'web_server_zones', 'tools', 'software'])->get());
+            $kept = $kept->merge(SetupItem::query()->whereNull('site_id')->where('server_id', $server->id)->whereIn('key', ['user_cron', 'web_server_zones', 'tools', 'software', 'web_server_extras'])->get());
 
             return $kept->where('key', 'inspected')->isEmpty()
                 ? [$this->item('unreadable', SetupSupport::Unsupported, 'The server did not answer over SSH, so it is unknown whether Docker, a mail server or other software runs on it beside what Forge manages.')]
@@ -345,15 +351,25 @@ class SetupAudit
             $items[] = $this->item('web_server_zones', SetupSupport::Automatic, collect($host['zones'])->map(fn (array $zone) => Str::limit($zone['line'], 140).($zone['cache'] ? ' ('.bytes($zone['bytes']).' in the cache)' : ''))->implode("\n"), ['zones' => $host['zones']]);
         }
 
+        $web = $host['web'] ?? null;
+
+        if ($web !== null && ($web['files'] !== [] || $web['catch_all'])) {
+            $items[] = $this->item('web_server_extras', SetupSupport::Automatic, implode("\n", array_filter([
+                $web['files'] ? 'Files of its own: '.implode(', ', $web['files']) : null,
+                $web['catch_all'] ? 'A server that turns away requests for names no site answers for' : null,
+            ])), $web);
+        }
+
         if (($host['tools'] ?? []) !== []) {
             $items[] = $this->item('tools', SetupSupport::Automatic, implode(', ', $host['tools']), ['packages' => $host['tools']]);
         }
 
         $software = $host['software'] ?? null;
 
-        if ($software !== null && ($software['memcached'] || $software['snaps'] !== [] || $software['npm'] !== [] || $software['apparmor'] !== [] || $software['browsers'] > 0 || ($software['fonts']['files'] ?? 0) > 0)) {
+        if ($software !== null && ($software['memcached'] || ($software['redis_appendonly'] ?? false) || $software['snaps'] !== [] || $software['npm'] !== [] || $software['apparmor'] !== [] || $software['browsers'] > 0 || ($software['fonts']['files'] ?? 0) > 0)) {
             $items[] = $this->item('software', SetupSupport::Automatic, implode("\n", array_filter([
                 $software['memcached'] ? 'memcached' : null,
+                ($software['redis_appendonly'] ?? false) ? 'Redis writes every change to disk (appendonly)' : null,
                 $software['snaps'] ? 'Snaps: '.implode(', ', $software['snaps']) : null,
                 $software['npm'] ? 'npm, for everybody: '.collect($software['npm'])->map(fn (string $version, string $name) => trim("{$name} {$version}"))->implode(', ') : null,
                 $software['apparmor'] ? 'AppArmor profiles: '.implode(', ', $software['apparmor']) : null,

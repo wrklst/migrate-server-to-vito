@@ -105,17 +105,57 @@ For every site named with `--live`:
    later. Its background processes start, what it schedules does not yet.
 3. *Verify the site on the target*: by hand, against the address of the stand-in. DNS is not touched before this
    step is ticked off.
-4. *Point DNS at the target*. Files the site wrote on the old server in its last minutes are handed over.
-5. The server is rebuilt like any other; the step that takes it offline refuses to run before the stand-in answers.
-6. On the rebuilt server the site is restored from the volume as it was, *brought up to date from the stand-in*
-   (its directory is mirrored), looked at again, and DNS comes back.
+4. *Point DNS at the target*. Files the site wrote on the old server in its last minutes are handed over. Where the
+   site is a Laravel application that keeps sessions in the Redis of its server, they go ahead right before the
+   switch and those that began in the minutes after it follow, so nobody is signed out. A site that answers for
+   every name below its domain takes every address record of the zone along that led to its server and belongs to
+   no other site.
+5. *Stop the site on the server it left and hand over its waiting jobs and sessions*. For whoever still has the
+   old address the site kept running there, with its scheduler and workers beside those of the new server. This
+   step puts it into maintenance mode there (`artisan down`: the scheduler starts nothing, workers take no new
+   job), closes the connections that are still open to the web server and the socket server, waits until no job
+   is being worked on (it answers "waiting"; run it again), and then copies what the application keeps in Redis:
+   waiting and delayed jobs, what Horizon knows about them, sessions. The queues are put aside on the old server
+   under another name, so nothing is done twice. `artisan up` there undoes the stop. A site that is no Laravel
+   application has nothing to stop.
+6. The server is rebuilt like any other; the step that takes it offline refuses to run before the stand-in answers.
+7. On the rebuilt server the site is restored from the volume as it was, *brought up to date from the stand-in*
+   (its directory is mirrored), looked at again, DNS comes back, and the stand-in is stopped and emptied the same way.
 
 Afterwards delete the stand-in at Hetzner and in Vito; the plan does not do that.
 
 What it needs: the site keeps its data elsewhere. A site with a database or Docker volumes on the server itself
-would write into a copy on the stand-in, so the copy step refuses it. Queues and caches in a local Redis start
-empty on the stand-in: a job that was started on one server and asked for on the other in the second DNS moved is
-lost. The machine that runs the migrator needs its SSH key in an agent, which it lends to the servers for the copy.
+would write into a copy on the stand-in, so the copy step refuses it. The cache in a local Redis starts empty on
+the stand-in: a cache that was copied would be stale. Sessions in memcached are not handed over. An application
+whose maintenance mode is kept in a cache both servers share cannot be stopped on one of them and stops the step.
+The machine that runs the migrator needs its SSH key in an agent, which it lends to the servers for the copy.
+
+How Redis travels: it is never opened to another server. A small program reads the keys on the server the site
+leaves and writes them out as Redis commands, which go through SSH into `redis-cli --pipe` on the other server.
+That works between versions of Redis that cannot read each other's dumps. Which keys belong to which application
+is told from their configuration: an application with a prefix of its own owns the keys that carry it, one without
+owns whatever no other application of the server marked as its own.
+
+### What else comes along from a Forge server
+
+- **A vhost file with whole server blocks** written by hand: the block that answers for the site becomes its
+  vhost; the others (a redirect of one name, a socket server such as Reverb) are written beside it.
+- **Every name below a domain** (`*.example.com`): the vhost answers for all of them with the certificate the site
+  had. Let's Encrypt issues such certificates through DNS only, so the web server cannot renew it;
+  `php artisan migrator:certificate <domain>` issues a new one through the connected DNS provider. A CNAME at
+  `_acme-challenge` that hands the challenge to Forge stops that until `--drop-delegation` deletes it.
+- **A vhost that answers from the directory of another site** of the server (a second domain in front of the same
+  application): its paths name where that site is now, and its PHP goes to the pool of that site. That site has to
+  be set up on the target first.
+- **A PHP-FPM pool beside the one of the panel**: set up again at the same socket, running as the user that owns
+  the code it serves. Only root reads its file on a Forge server; recording the settings of the site stops with
+  the one command that makes it readable.
+- **Files beside the configuration of the web server** (lists of addresses, maps, `conf.d`), and a server that
+  turns away requests for names no site answers for (over HTTPS; over HTTP Vito's own default server answers).
+- **The size of the PHP pool** (`pm.max_children`, spare servers, `request_terminate_timeout`) as the pool the
+  site ran in had it, and **Redis that writes every change to disk** (`appendonly`).
+- **A hidden directory in the home directory** that a scheduled job of the old user runs scripts in (a backup):
+  it goes to `~/from-old-server` with the rest, and its scripts name the new place.
 
 ## Sites that are deployed from a repository
 

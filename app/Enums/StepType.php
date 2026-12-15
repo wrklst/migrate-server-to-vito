@@ -36,6 +36,7 @@ enum StepType: string
     case SyncBack = 'sync_back';
     case ReplicateDatabase = 'replicate_database';
     case SwitchDatabase = 'switch_database';
+    case HandOverState = 'hand_over_state';
 
     public function label(): string
     {
@@ -72,6 +73,7 @@ enum StepType: string
             self::SyncBack => 'Bring the site up to date from the stand-in server',
             self::ReplicateDatabase => 'Copy the databases to the other server and let it follow',
             self::SwitchDatabase => 'Let the other server take over the databases',
+            self::HandOverState => 'Stop the site on the server it left and hand over its waiting jobs and sessions',
         };
     }
 

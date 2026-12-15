@@ -55,11 +55,11 @@ test('a site that has to stay reachable goes to a stand-in before its server is 
         // The fresh server becomes a server of Vito first, with the services of the one it stands in for.
         ->and($groups['Make stand-in a Vito server'])->toBe([StepType::AuthorizeKey, StepType::AddToVito, StepType::WaitVitoReady])
         ->and(standInStep(StepType::AddToVito, 'Make stand-in')->metaValue('services'))->toContain('memory_database:redis')->toContain('php:php')
-        ->and($groups['img.example: stand in on stand-in'])->toBe([StepType::CopyLive, StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::VerifySite, StepType::SwitchDns, StepType::EnableSsl])
+        ->and($groups['img.example: stand in on stand-in'])->toBe([StepType::CopyLive, StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::VerifySite, StepType::SwitchDns, StepType::HandOverState, StepType::EnableSsl])
         ->and($out->pluck('source_server_id')->unique()->all())->toBe([$this->forge->id])
         ->and($out->pluck('target_server_id')->unique()->all())->toBe([$this->standIn->id])
         // The site is on the volume and restored like the others; DNS comes back from the stand-in after a look at it.
-        ->and($back->map->type->all())->toBe([StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::SyncBack, StepType::VerifySite, StepType::SwitchDns, StepType::EnableSsl])
+        ->and($back->map->type->all())->toBe([StepType::CreateSite, StepType::RestoreSite, StepType::ConfigureSite, StepType::SyncBack, StepType::VerifySite, StepType::SwitchDns, StepType::HandOverState, StepType::EnableSsl])
         ->and($back->firstWhere('type', StepType::SwitchDns))->source_server_id->toBe($this->standIn->id)->target_server_id->toBe($this->forge->id)
         ->and($back->firstWhere('type', StepType::RestoreSite))->source_server_id->toBe($this->forge->id)
         ->and($groups['shop.example: restore on forge-one'])->not->toContain(StepType::SwitchDns)

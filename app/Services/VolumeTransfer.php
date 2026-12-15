@@ -417,6 +417,14 @@ class VolumeTransfer
         $mount = self::MOUNT;
 
         $output = Process::timeout(120)->input(<<<BASH
+        # Files somebody put beside the configuration: lists of addresses and maps that files in conf.d and vhosts read.
+        for file in {$mount}/etc/nginx/*; do
+            [ -f "\$file" ] || continue
+            name=\$(basename "\$file")
+            case "\$name" in nginx.conf|dhparams.pem|forge_fastcgi_defaults) continue;; esac
+            [ -e "/etc/nginx/\$name" ] && continue
+            install -m 644 -o root -g root "\$file" "/etc/nginx/\$name" && echo "beside \$name"
+        done
         for file in {$mount}/etc/nginx/conf.d/*.conf; do
             [ -f "\$file" ] || continue
             name=\$(basename "\$file")
@@ -426,14 +434,38 @@ class VolumeTransfer
             cp "\$file" "/etc/nginx/conf.d/\$name"
             if nginx -t > /dev/null 2>&1; then echo "added \$name"; else rm -f "/etc/nginx/conf.d/\$name"; echo "refused \$name"; fi
         done
+        # A server that turns away what is asked of names no site answers for, where the old server had one and
+        # nothing here is the default yet. Without it the first site in the alphabet answers for every unknown name.
+        if grep -lsE '^[[:space:]]*return[[:space:]]+444;' {$mount}/etc/nginx/sites-enabled/* {$mount}/etc/nginx/sites-available/* 2> /dev/null | xargs -r grep -lsE 'default_server' > /dev/null 2>&1 \\
+            && ! grep -rsqE 'listen[^;]*443[^;]*default_server' /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf; then
+            cat > /etc/nginx/sites-available/000-catch-all <<'CATCHALL'
+        # Written by the Vito migrator, as the old server had it: names no site answers for get no answer over HTTPS.
+        # Over HTTP the default server of Vito answers them, which also checks the domains of new sites.
+        server {
+            listen 443 ssl default_server;
+            listen [::]:443 ssl default_server;
+            server_name _;
+            ssl_reject_handshake on;
+            return 444;
+        }
+        CATCHALL
+            ln -sf /etc/nginx/sites-available/000-catch-all /etc/nginx/sites-enabled/000-catch-all
+            if nginx -t > /dev/null 2>&1; then echo "catchall ok"; else rm -f /etc/nginx/sites-enabled/000-catch-all /etc/nginx/sites-available/000-catch-all; echo "catchall refused"; fi
+        fi
         nginx -t > /dev/null 2>&1 && systemctl reload nginx
         BASH)->run($this->ssh($server, TransferScript::loginUser(Panel::Vito))." 'sudo bash -s'")->output();
 
         preg_match_all('/^(added|refused) (\S+)$/m', $output, $found, PREG_SET_ORDER);
+        preg_match_all('/^beside (\S+)$/m', $output, $beside);
 
-        return array_map(fn (array $line) => $line[1] === 'added'
-            ? "Web server: {$line[2]} of the old server is in place again."
-            : "! Web server: {$line[2]} of the old server was not taken over, the new web server does not accept it next to its own configuration.", $found);
+        return [
+            ...($beside[1] ? ['Web server: what lay beside its configuration on the old server is in place again: '.implode(', ', $beside[1]).'.'] : []),
+            ...array_map(fn (array $line) => $line[1] === 'added'
+                ? "Web server: {$line[2]} of the old server is in place again."
+                : "! Web server: {$line[2]} of the old server was not taken over, the new web server does not accept it next to its own configuration.", $found),
+            ...(str_contains($output, 'catchall ok') ? ['Web server: names no site answers for get no answer, as on the old server.'] : []),
+            ...(str_contains($output, 'catchall refused') ? ['! Web server: the server that turns away unknown names could not be written; the first site in the alphabet answers for them.'] : []),
+        ];
     }
 
     /**
@@ -442,30 +474,46 @@ class VolumeTransfer
      * server, with the directories of the sites named where they are now. Hidden files (keys, the settings of
      * tools) are given to the site users when their sites are restored and are not copied here.
      *
+     * A hidden directory comes along where a scheduled job of the old user runs something in it, such as the
+     * scripts of a backup: without it the job would start nothing. What those scripts name in the old home
+     * directory they name where it is now.
+     *
      * @param  array<string, string>  $paths  Old directory of every site => its new one.
+     * @param  list<array{expression: string, command: string}>  $jobs  What the old user had scheduled itself.
      * @return list<string>
      */
-    public function restoreHome(Server $server, array $paths): array
+    public function restoreHome(Server $server, array $paths, array $jobs = [], string $oldHome = '/home/forge'): array
     {
         $mount = self::MOUNT;
         $user = TransferScript::loginUser(Panel::Vito);
         $target = "/home/{$user}/from-old-server";
         $rewrite = DockerApps::rewriteCommands($paths, $target, 3);
+        $hidden = collect($jobs)->flatMap(fn (array $job) => preg_match_all('#'.preg_quote(rtrim($oldHome, '/'), '#').'/(\.[A-Za-z0-9_][A-Za-z0-9._-]*)/#', $job['command'], $found) > 0 ? $found[1] : [])
+            ->reject(fn (string $name) => in_array($name, ['.config', '.cache', '.ssh', '.vito-migrator'], true))->unique()->values();
+        $include = $hidden->map(fn (string $name) => '--include='.escapeshellarg("/{$name}/***"))->implode(' ');
+        $named = $hidden->map(fn (string $name) => escapeshellarg("{$target}/{$name}"))->implode(' ');
+        $home = rtrim($oldHome, '/');
+        $ofHome = $hidden->isEmpty() ? 'true' : "grep -rlIZ --include='*.sh' -- '{$home}/' {$named} 2> /dev/null | xargs -0 -r sed -i 's#{$home}/\\.config/rclone#/home/{$user}/.config/rclone#g; s#{$home}/#{$target}/#g'";
 
         $output = Process::timeout(600)->input(<<<BASH
         [ -d {$mount}/home ] || exit 0
         [ -e {$target} ] && { echo "present \$(ls -A {$target} | wc -l)"; exit 0; }
-        COUNT=\$(find {$mount}/home -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l)
+        COUNT=\$(( \$(find {$mount}/home -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l) + {$hidden->count()} ))
         [ "\$COUNT" -gt 0 ] || exit 0
         mkdir -p {$target}
-        rsync -a --exclude='/.*' {$mount}/home/ {$target}/
+        rsync -a {$include} --exclude='/.*' {$mount}/home/ {$target}/
         {$rewrite}
+        {$ofHome}
+        for dir in {$named}; do [ -d "\$dir" ] && echo "hidden \$(basename "\$dir")"; done
         chown -R {$user}:{$user} {$target} && chmod 700 {$target}
         echo "copied \$COUNT"
         BASH)->run($this->ssh($server, $user)." 'sudo bash -s'")->output();
 
+        preg_match_all('/^hidden (\S+)$/m', $output, $came);
+
         return preg_match('/^(copied|present) (\d+)/m', $output, $found) === 1
-            ? ["What lay in the home directory of the old server beside the sites ({$found[2]} entries: scripts, notes) is in {$target}, with the directories of the sites named where they are now."]
+            ? ["What lay in the home directory of the old server beside the sites ({$found[2]} entries: scripts, notes) is in {$target}, with the directories of the sites named where they are now."
+                .($came[1] ? ' With it '.implode(', ', $came[1]).', which scheduled jobs of the old user run something in.' : '')]
             : [];
     }
 

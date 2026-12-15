@@ -132,8 +132,9 @@ test('applications that name the database server are found by any setting that h
     $clients = (new DatabaseClients)->find($this->old, Panel::Forge, ['127.0.0.1', 'localhost', '10.0.0.5']);
 
     expect($clients)->toHaveCount(1)->and($clients[0])->toMatchArray(['domain' => 'app.example', 'app' => '/home/forge/app.example/current', 'php' => 'php8.4', 'keys' => ['DB_HOST', 'DB_HOST_PULSE'], 'cached' => true]);
-    // Every setting whose name holds HOST and whose value is one of the old addresses, quoted or not.
-    Process::assertRan(fn ($process) => str_contains((string) $process->input, "grep -E '^[A-Z0-9_]*HOST[A-Z0-9_]*='") && str_contains((string) $process->input, '127\.0\.0\.1|localhost|10\.0\.0\.5')
+    // Only settings that name the database server: REDIS_HOST, MEMCACHED_HOST and MAIL_HOST hold 127.0.0.1 too, and
+    // a rehearsal showed them being sent to the new database server along with it.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "grep -E '^([A-Z0-9_]*_)?(DB|DATABASE|MYSQL|MARIADB)(_[A-Z0-9]+)*_HOST(_[A-Z0-9_]+)?='") && str_contains((string) $process->input, '127\.0\.0\.1|localhost|10\.0\.0\.5')
         && str_contains((string) $process->input, "look 'app.example' '/home/forge/app.example' 'forge' 'php8.4'"));
 });
 
@@ -180,4 +181,16 @@ test('a server with live sites that keep their data in its mysql gets the databa
         ->and(array_search('Move the databases of old to stand-in', $titles))->toBeLessThan(array_search('app.example: stand in on stand-in', $titles))
         ->and(array_search('Bring the databases back from stand-in to old', $titles))->toBeGreaterThan(array_search('Take old offline and rebuild it as a Vito server', $titles))
         ->and(array_search('Bring the databases back from stand-in to old', $titles))->toBeLessThan(array_search('app.example: restore on old and come back from stand-in', $titles));
+});
+
+test('only settings of the database are taken for its address, and an address inside a connection string stops the move', function () {
+    $pattern = '/^([A-Z0-9_]*_)?(DB|DATABASE|MYSQL|MARIADB)(_[A-Z0-9]+)*_HOST(_[A-Z0-9_]+)?=/';
+
+    expect(collect(['DB_HOST=', 'DB_HOST_PULSE=', 'TENANT_DB_HOST=', 'DB_READ_HOST=', 'MYSQL_HOST=', 'DATABASE_HOST='])->every(fn ($line) => preg_match($pattern, $line) === 1))->toBeTrue()
+        ->and(collect(['REDIS_HOST=', 'MEMCACHED_HOST=', 'MAIL_HOST=', 'HORIZON_REDIS_HOST=', 'REVERB_HOST=', 'PUSHER_HOST=', 'SESSION_DOMAIN=', 'DBIP_HOST='])->contains(fn ($line) => preg_match($pattern, $line) === 1))->toBeFalse();
+
+    Site::factory()->on($this->old)->create(['domain' => 'app.example', 'site_user' => 'forge', 'php_version' => '8.4']);
+    Process::fake(fn () => Process::result("URL app.example\n"));
+
+    expect(fn () => (new DatabaseClients)->find($this->old, Panel::Forge, ['127.0.0.1']))->toThrow(RuntimeException::class, 'inside a connection string');
 });

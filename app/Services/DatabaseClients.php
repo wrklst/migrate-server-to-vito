@@ -47,13 +47,21 @@ class DatabaseClients
             [ -e "\$base/.deploy/current" ] && app=\$base/.deploy/current
             [ ! -e "\$base/.deploy/current" ] && [ -e "\$base/current" ] && app=\$base/current
             [ -f "\$env" ] || return 0
-            keys=\$(grep -E '^[A-Z0-9_]*HOST[A-Z0-9_]*=' "\$env" | sed -E "s/^([A-Z0-9_]+)=[\\"']?([^\\"']*)[\\"']?\\s*\$/\\1 \\2/" | awk '\$2 ~ /^({$pattern})\$/ {print \$1}' | tr '\\n' ',')
+            # Only what names the database server. Redis, memcached and the mail server are called "host" too and
+            # are at 127.0.0.1 just the same; they do not move with the database.
+            keys=\$(grep -E '^([A-Z0-9_]*_)?(DB|DATABASE|MYSQL|MARIADB)(_[A-Z0-9]+)*_HOST(_[A-Z0-9_]+)?=' "\$env" | sed -E "s/^([A-Z0-9_]+)=[\\"']?([^\\"']*)[\\"']?\\s*\$/\\1 \\2/" | awk '\$2 ~ /^({$pattern})\$/ {print \$1}' | tr '\\n' ',')
+            # An address inside a connection string cannot be replaced like a setting of its own.
+            if grep -E '^[A-Z0-9_]*(DATABASE|DB)[A-Z0-9_]*URL=' "\$env" | grep -qE '[@/]({$pattern})[:/]'; then echo "URL \$1"; fi
             [ -n "\$keys" ] || return 0
             cached=no; [ -f "\$app/bootstrap/cache/config.php" ] && cached=yes
             echo "CLIENT \$1 \$env \$app \$3 \$4 \$cached \$keys"
         }
         {$script}
         BASH);
+
+        if (preg_match_all('/^URL (\S+)$/m', $output, $urls) > 0) {
+            throw new RuntimeException("On {$server->name} ".implode(', ', $urls[1]).' name the database server inside a connection string (DATABASE_URL or the like). This tool only replaces settings that hold the address alone; nothing was changed.');
+        }
 
         preg_match_all('/^CLIENT (\S+) (\S+) (\S+) (\S+) (\S+) (yes|no) (\S+)$/m', $output, $found, PREG_SET_ORDER);
 

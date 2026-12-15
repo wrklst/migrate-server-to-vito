@@ -815,7 +815,7 @@ class StepRunner
             }
         }
 
-        $move->cleanUp($source, $step->source_panel);
+        $move->cleanUp($source, $step->source_panel, $target);
 
         if ($problems !== []) {
             throw new RuntimeException(implode("\n", [...$lines, ...$problems, 'The databases are on '.$target->name.' and writable there; what is named above still has to be put right.']));

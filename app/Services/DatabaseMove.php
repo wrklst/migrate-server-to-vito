@@ -241,12 +241,20 @@ class DatabaseMove
     }
 
     /**
-     * After the move the old source keeps what it had, frozen. The account made for the move on a Vito source goes.
+     * After the move the old source keeps what it had, frozen. The account root made for the move on a Vito source
+     * goes, on the source and on the target, which got it with the copy.
      */
-    public function cleanUp(Server $source, Panel $panel): void
+    public function cleanUp(Server $source, Panel $panel, ?Server $target = null): void
     {
-        if ($panel === Panel::Vito) {
-            rescue(fn () => $this->root($source, 'mysql -e "SET GLOBAL super_read_only = OFF; DROP USER IF EXISTS \''.self::REPLICA_USER.'\'@\'%\'; SET GLOBAL super_read_only = ON;"'), report: false);
+        if ($panel !== Panel::Vito) {
+            return;
+        }
+
+        $drop = "DROP USER IF EXISTS '".self::REPLICA_USER."'@'%';";
+        rescue(fn () => $this->root($source, "mysql -e \"SET GLOBAL super_read_only = OFF; {$drop} SET GLOBAL super_read_only = ON;\""), report: false);
+
+        if ($target !== null) {
+            rescue(fn () => $this->root($target, "mysql -e \"{$drop}\""), report: false);
         }
     }
 

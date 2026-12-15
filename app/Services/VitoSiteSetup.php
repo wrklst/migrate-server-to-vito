@@ -79,7 +79,9 @@ class VitoSiteSetup
             $lines[] = $this->ensureCertificate($site, $target);
         }
 
-        if ($elsewhere = array_values(array_diff($site->hostnames(), $this->certificateNames($site, $target)))) {
+        $covered = $this->certificateNames($site, $target);
+
+        if ($elsewhere = array_values(array_filter(array_diff($site->hostnames(), $covered), fn (string $host) => ! in_array('*.'.Str::after($host, '.'), $covered, true)))) {
             $lines[] = '! '.implode(', ', $elsewhere).' '.(count($elsewhere) === 1 ? 'leads' : 'lead').' to another server of the inventory, so the certificate does not cover '.(count($elsewhere) === 1 ? 'it' : 'them').'. The site still answers under '.(count($elsewhere) === 1 ? 'that name' : 'those names').' here.';
         }
 
@@ -254,7 +256,7 @@ class VitoSiteSetup
         $user ??= $site->site_user ?: TransferScript::loginUser(Panel::SpinupWp);
         $file = 'probe-'.Str::lower(Str::random(16)).'.php';
         $keys = var_export(self::INI, true);
-        $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; $pool = []; foreach (glob("/etc/php/".PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION."/fpm/pool.d/*.conf") ?: [] as $f) { $c = @parse_ini_file($f, true, INI_SCANNER_RAW) ?: []; foreach (["pm.max_children", "pm.start_servers", "pm.min_spare_servers", "pm.max_spare_servers", "request_terminate_timeout"] as $k) { if (isset($c[$s["pool"] ?? "www"][$k])) { $pool[$k] = (int) $c[$s["pool"] ?? "www"][$k]; } } } echo json_encode(["pool" => $pool, "ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
+        $php = '<?php header("Content-Type: application/json"); $s = function_exists("fpm_get_status") ? fpm_get_status() : []; $pool = []; foreach (glob("/etc/php/".PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION."/fpm/pool.d/*.conf") ?: [] as $f) { $c = @parse_ini_file($f, true, INI_SCANNER_RAW) ?: []; foreach (["pm.max_children", "pm.start_servers", "pm.min_spare_servers", "pm.max_spare_servers", "request_terminate_timeout"] as $k) { if (isset($c[$s["pool"] ?? "www"][$k])) { $pool[$k] = (int) $c[$s["pool"] ?? "www"][$k]; } } } echo json_encode(["ini" => array_map("ini_get", array_combine('.$keys.', '.$keys.')), "pool" => $pool, "pm" => $s["process-manager"] ?? "dynamic", "children" => $s["total-processes"] ?? 5, "modules" => array_map("strtolower", get_loaded_extensions())]);';
 
         // A site behind a password, or one whose front controller swallows the request, does not answer the probe.
         // Then the settings are read from the configuration of PHP-FPM and of the pool of the site instead.
@@ -1077,7 +1079,8 @@ class VitoSiteSetup
     {
         $user = TransferScript::loginUser($source->panel);
 
-        return "Run on {$source->name} as {$user}, it asks for the sudo password: `sudo sh -c 'for f in /etc/php/*/fpm/pool.d/*.conf; do install -D -m 600 -o {$user} -g {$user} \"\$f\" \"/home/{$user}/.vito-migrator\$f\"; done'` Then copy the site again.";
+        // The directory itself stays the user's: the migration writes into it later.
+        return "Run on {$source->name} as {$user}, it asks for the sudo password: `mkdir -p ~/.vito-migrator && sudo sh -c 'for f in /etc/php/*/fpm/pool.d/*.conf; do install -D -m 600 \"\$f\" \"/home/{$user}/.vito-migrator\$f\"; done; chown -R {$user}:{$user} /home/{$user}/.vito-migrator'` Then copy the site again.";
     }
 
     private function root(Server $server, string $script): string

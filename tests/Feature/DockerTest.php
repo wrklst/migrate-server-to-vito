@@ -330,7 +330,7 @@ test('the vhost of a site that passes requests on is taken from forge with its r
 
     expect($proxied['served'])->toBe(['help.example'])
         ->and($proxied['body'])->toContain('proxy_pass http://127.0.0.1:3003;')->toContain("sub_filter '</body>' '<script>(function(){ fix(); })();</script></body>';")->toContain('client_max_body_size 20m;')
-        ->not->toContain('forge-conf')->not->toContain('access_log')->not->toContain('error_log')->not->toContain('well-known')->not->toContain('index index.html');
+        ->not->toContain('forge-conf')->toContain('access_log off;')->not->toContain('access_log /')->not->toContain('error_log')->not->toContain('well-known')->not->toContain('index index.html');
 
     $vhost = (fn () => $this->proxyVhost($desk, '/home/deskexample/desk.example/public', $proxied, '/etc/letsencrypt/live/desk.example'))->call(app(VitoSiteSetup::class));
 

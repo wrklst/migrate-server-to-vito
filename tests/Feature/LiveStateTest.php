@@ -126,6 +126,8 @@ test('a file of whole server blocks becomes the vhost of the site and servers be
         // What Forge read into the server block from a directory of the site is said outright.
         ->toContain("include /etc/nginx/cloudflare-realip.conf;\nif (\$block_direct) { return 444; }")
         ->toContain('fastcgi_pass unix:/run/php/php8.5-fpm-appexample.sock;')->toContain('fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;')
+        // Requests were not written down on the old server, so they are not here.
+        ->toContain("        access_log off;\n    }\n    location / {")->toMatch('/^    access_log off;$/m')
         ->and(array_column($custom['extra'], 'names'))->toBe([['old.app.example'], ['ws.app.example']])
         ->and($custom['extra'][0]['body'])->toBe('return 301 https://new.app.example$request_uri;')
         ->and($custom['extra'][1]['body'])->toContain('proxy_pass http://127.0.0.1:8084;')->not->toContain('the socket server')

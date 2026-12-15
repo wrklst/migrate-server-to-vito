@@ -270,7 +270,9 @@ class ConfigBackup
 
         // Only what the server block says for itself: a location keeps its own directory and its own log.
         foreach (explode("\n", $body) as $line) {
-            $own = $depth === 0 && preg_match('/^[ \t]*(?:include\s+forge-conf\/[^;]*|(?:access_log|error_log|index|root|server_tokens|listen|server_name|http2|ssl_\w+)\s[^;]*);[ \t]*(?:#.*)?$/', $line) === 1;
+            // A site whose requests were not written down stays that way: `access_log off` cancels the log of the new vhost.
+            $own = $depth === 0 && preg_match('/^[ \t]*access_log\s+off;/', $line) !== 1
+                && preg_match('/^[ \t]*(?:include\s+forge-conf\/[^;]*|(?:access_log|error_log|index|root|server_tokens|listen|server_name|http2|ssl_\w+)\s[^;]*);[ \t]*(?:#.*)?$/', $line) === 1;
             $code = self::withoutComments($line);
             $depth = max(0, $depth + substr_count($code, '{') - substr_count($code, '}'));
 

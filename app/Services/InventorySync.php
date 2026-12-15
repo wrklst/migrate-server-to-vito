@@ -151,7 +151,8 @@ class InventorySync
                 'forge_organization' => $data['organization'],
                 'ubuntu_version' => $data['ubuntu_version'] ?? null,
                 'database_server' => $data['database_type'] ?? null,
-                'has_redis' => filled($data['redis_status'] ?? null),
+                // Forge does not tell of every Redis; what the server itself told before is not taken back.
+                'has_redis' => filled($data['redis_status'] ?? null) || (bool) $server->has_redis,
                 'size' => $data['size'] ?? null,
                 'region' => $data['region'] ?? null,
             ])->save();
@@ -164,6 +165,11 @@ class InventorySync
             $claimedProcessIds = [];
             // What Forge does not know of: Docker, a mail server, vhosts that pass requests on.
             $host = app(ServerProbe::class)->read($server);
+
+            // A stand-in and the rebuilt server get Redis only when the plan knows of it at the start.
+            if (($host['software']['redis'] ?? false) && ! $server->has_redis) {
+                $server->forceFill(['has_redis' => true])->save();
+            }
 
             foreach ($client->sites($data['organization'], (int) $data['id']) as $siteData) {
                 $site = Site::query()->firstOrNew(['domain' => strtolower($siteData['name'])]);

@@ -82,6 +82,7 @@ class ServerProbe
         # AppArmor profiles that belong to no package.
         section SERVICES
         systemctl is-active --quiet memcached 2>/dev/null && echo memcached
+        { systemctl is-active --quiet redis-server 2>/dev/null || systemctl is-active --quiet redis 2>/dev/null; } && echo redis
         [ "$(redis-cli CONFIG GET appendonly 2>/dev/null | tail -n 1)" = yes ] && echo redis-appendonly
         section SNAPS
         snap list 2>/dev/null | awk 'NR > 1 {print $1}' || true
@@ -219,6 +220,7 @@ class ServerProbe
 
         return [
             'memcached' => in_array('memcached', $lines('SERVICES'), true),
+            'redis' => in_array('redis', $lines('SERVICES'), true),
             'redis_appendonly' => in_array('redis-appendonly', $lines('SERVICES'), true),
             // What snapd brings itself and what other snaps pull in is not something somebody chose.
             'snaps' => array_values(array_filter($lines('SNAPS'), fn (string $snap) => preg_match('/^[a-z0-9][a-z0-9-]*$/', $snap) === 1

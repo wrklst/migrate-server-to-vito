@@ -725,7 +725,7 @@ test('which vhosts hold rules of their own is told from their bodies, and what w
         '---PROXIES---', '---END---',
     ]));
 
-    expect($read['software'])->toBe(['memcached' => true, 'redis_appendonly' => false, 'snaps' => ['chromium'], 'npm' => ['puppeteer' => '24.39.1', 'pm2' => '6.0.14'], 'apparmor' => ['puppeteer-chrome'], 'browsers' => 388475605, 'fonts' => ['files' => 1472, 'bytes' => 622000000]])
+    expect($read['software'])->toBe(['memcached' => true, 'redis' => false, 'redis_appendonly' => false, 'snaps' => ['chromium'], 'npm' => ['puppeteer' => '24.39.1', 'pm2' => '6.0.14'], 'apparmor' => ['puppeteer-chrome'], 'browsers' => 388475605, 'fonts' => ['files' => 1472, 'bytes' => 622000000]])
         ->and(collect($read['vhosts'])->map->custom->all())->toBe([77 => false, 78 => true, 79 => true])
         ->and($read['vhosts'][78]['locations'])->toBe(['/downloads']);
 

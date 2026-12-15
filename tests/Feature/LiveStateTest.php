@@ -436,3 +436,12 @@ test('the hidden directory a scheduled job of the old user runs its scripts in c
         && ! str_contains((string) $process->input, '/.ssh/***') && ! str_contains((string) $process->input, '/.config/***')
         && str_contains((string) $process->input, 's#/home/forge/#/home/vito/from-old-server/#g'));
 });
+
+test('redis the panel does not tell of is known from the server itself, so a stand-in gets it too', function () {
+    $host = ServerProbe::parse("---SERVICES---\nmemcached\nredis\nredis-appendonly\n---END---\n");
+
+    expect($host['software'])->toMatchArray(['memcached' => true, 'redis' => true, 'redis_appendonly' => true])
+        ->and(ServerProbe::script())->toContain('systemctl is-active --quiet redis-server')
+        // The sync does not take back what the server told before, and takes it from the probe.
+        ->and((string) file_get_contents(app_path('Services/InventorySync.php')))->toContain('|| (bool) $server->has_redis')->toContain("\$host['software']['redis'] ?? false");
+});

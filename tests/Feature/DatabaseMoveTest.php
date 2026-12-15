@@ -1,0 +1,113 @@
+<?php
+
+use App\Enums\Panel;
+use App\Enums\Provider;
+use App\Exceptions\StepBlocked;
+use App\Models\Connection;
+use App\Models\Server;
+use App\Services\DatabaseMove;
+use Illuminate\Support\Facades\Process;
+
+beforeEach(function () {
+    Connection::for(Provider::Forge)->fill(['credentials' => ['token' => 'f', 'ssh_user' => 'forge']])->save();
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.test', 'token' => 'v', 'ssh_user' => 'vito']])->save();
+    $this->old = Server::factory()->create(['name' => 'old', 'panel' => Panel::Forge, 'ip_address' => '203.0.113.1']);
+    $this->new = Server::factory()->create(['name' => 'new', 'panel' => Panel::Vito, 'ip_address' => '203.0.113.9']);
+});
+
+/**
+ * What the two servers answer, by what they are asked.
+ *
+ * @param  array<string, string>  $overrides  Facts of the source.
+ */
+function mysqlServers(array $overrides = [], string $onTarget = '0'): void
+{
+    $facts = ['version' => '8.4.13', 'log_bin' => '1', 'server_id' => '1', 'bytes' => (string) (15 * 1024 ** 3), 'databases' => '147', 'other_engines' => '0', 'clone' => '0', ...$overrides];
+
+    Process::fake(function ($process) use ($facts, $onTarget) {
+        $input = (string) $process->input;
+
+        return Process::result(match (true) {
+            str_contains($input, 'FACT version') => "ACCOUNT ok\n".collect($facts)->map(fn ($value, $name) => "FACT {$name} {$value}")->implode("\n"),
+            str_contains($input, 'CRED $(') => "ACCOUNT ok\nCRED ".base64_encode('forge').' '.base64_encode('s3cretPass'),
+            str_contains($input, 'count(distinct table_schema)') => $onTarget,
+            str_contains($input, 'SHOW REPLICA STATUS') && str_contains($input, 'grep -c') => '0',
+            str_contains($input, 'clone_valid_donor_list') => 'VERSION 8.4.13-0ubuntu0.26.04.1',
+            str_contains($input, 'performance_schema.clone_status') => 'Completed mysql-bin.000002 95850',
+            str_contains($input, 'SET GLOBAL super_read_only = ON; SHOW BINARY LOG STATUS') => "ACCOUNT ok\nmysql-bin.000002\t256112",
+            str_contains($input, 'SOURCE_POS_WAIT') => "3\n",
+            default => "ACCOUNT ok\n",
+        });
+    });
+}
+
+test('where the binary log is off the owner is told what to run, and nothing is copied', function () {
+    mysqlServers(['log_bin' => '0']);
+
+    expect(fn () => (new DatabaseMove)->start($this->old, Panel::Forge, '10.0.0.5', $this->new, '10.0.0.9', ['/home/forge/app.example/.env']))
+        ->toThrow(StepBlocked::class, 'restarts MySQL');
+
+    expect(DatabaseMove::enableBinaryLog())->toContain('skip-log-bin')->toContain('log_bin = mysql-bin')->toContain('systemctl restart mysql');
+    Process::assertNotRan(fn ($process) => str_contains((string) $process->input, 'CLONE INSTANCE'));
+});
+
+test('a target that holds databases is never overwritten, and tables a clone would empty stop the move', function () {
+    mysqlServers(onTarget: '3');
+    expect(fn () => (new DatabaseMove)->start($this->old, Panel::Forge, '10.0.0.5', $this->new, '10.0.0.9', ['/home/forge/app.example/.env']))
+        ->toThrow(StepBlocked::class, 'holds 3 databases already');
+    Process::assertNotRan(fn ($process) => str_contains((string) $process->input, 'CLONE INSTANCE'));
+
+    mysqlServers(['other_engines' => '4']);
+    expect(fn () => (new DatabaseMove)->start($this->old, Panel::Forge, '10.0.0.5', $this->new, '10.0.0.9', ['/home/forge/app.example/.env']))
+        ->toThrow(StepBlocked::class, 'not InnoDB');
+});
+
+test('the target is filled from the source, gets its root back for vito and follows without taking writes', function () {
+    mysqlServers();
+
+    $lines = (new DatabaseMove)->start($this->old, Panel::Forge, '10.0.0.5', $this->new, '10.0.0.9', ['/home/forge/app.example/.env']);
+
+    expect(implode("\n", $lines))->toContain('The clone plugin was loaded on old; MySQL was not restarted')
+        ->toContain('147 databases (15 GB) of old were copied to new')->toContain('Nothing was stopped on old')
+        ->toContain('follows old from mysql-bin.000002:95850')
+        // The password is in no line a person reads.
+        ->not->toContain('s3cretPass');
+
+    // On the source: as the account of an application, found on the server by what it may do.
+    Process::assertRan(fn ($process) => str_contains($process->command, 'forge@203.0.113.1') && str_contains((string) $process->input, "'/home/forge/app.example/.env'") && str_contains((string) $process->input, 'BACKUP_ADMIN') && str_contains((string) $process->input, 'INSTALL PLUGIN clone'));
+    // On the target: an ID of its own, only this donor, the copy, root through the socket, then following read-only.
+    Process::assertRan(fn ($process) => str_contains($process->command, 'vito@203.0.113.9') && str_contains((string) $process->input, 'server_id = '.(1000 + $this->new->id)) && str_contains((string) $process->input, "clone_valid_donor_list = '10.0.0.5:3306'"));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "CLONE INSTANCE FROM 'forge'@'10.0.0.5':3306 IDENTIFIED BY 's3cretPass';"));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "ALTER USER 'root'@'localhost' IDENTIFIED WITH auth_socket;") && str_contains((string) $process->input, 'rm -f /etc/mysql/mysql.conf.d/zz-vito-migrator-init.cnf'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'SET GLOBAL super_read_only = ON; CHANGE REPLICATION SOURCE TO') && str_contains((string) $process->input, "SOURCE_LOG_FILE='mysql-bin.000002', SOURCE_LOG_POS=95850") && str_contains((string) $process->input, 'START REPLICA;'));
+});
+
+test('taking over freezes the source for accounts with SUPER too, waits for the target and only then makes it writable', function () {
+    mysqlServers();
+
+    expect((new DatabaseMove)->takeOver($this->old, Panel::Forge, $this->new, ['/home/forge/app.example/.env']))->toBeFloat();
+
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'SET GLOBAL super_read_only = ON; SHOW BINARY LOG STATUS'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "SOURCE_POS_WAIT('mysql-bin.000002', 256112, 60)"));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'));
+});
+
+test('a target that does not catch up does not take over, and the source takes writes again', function () {
+    $ran = [];
+    Process::fake(function ($process) use (&$ran) {
+        $input = (string) $process->input;
+        $ran[] = $input;
+
+        return Process::result(match (true) {
+            str_contains($input, 'SHOW BINARY LOG STATUS') => "ACCOUNT ok\nmysql-bin.000002\t256112",
+            str_contains($input, 'SOURCE_POS_WAIT') => '-1',
+            default => "ACCOUNT ok\n",
+        });
+    });
+
+    expect(fn () => (new DatabaseMove)->takeOver($this->old, Panel::Forge, $this->new, ['/home/forge/app.example/.env']))
+        ->toThrow(RuntimeException::class, 'old takes writes again; the move did not happen');
+
+    expect(collect($ran)->contains(fn (string $input) => str_contains($input, 'STOP REPLICA')))->toBeFalse()
+        ->and(collect($ran)->last())->toContain('SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF');
+});

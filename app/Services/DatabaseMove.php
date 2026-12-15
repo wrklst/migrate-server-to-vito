@@ -82,7 +82,7 @@ class DatabaseMove
      */
     public static function enableBinaryLog(): string
     {
-        return "sudo sh -c \"grep -rlE '^(skip-log-bin|disable[-_]log[-_]bin)' /etc/mysql/ | sort -u | xargs -r sed -i -E 's/^(skip-log-bin|disable[-_]log[-_]bin).*/log_bin = mysql-bin\\nbinlog_expire_logs_seconds = 259200/' && systemctl restart mysql\"";
+        return "sudo sh -c \"grep -rlE '^(skip-log-bin|disable[-_]log[-_]bin)' /etc/mysql/ | sort -u | xargs -r sed -i --follow-symlinks -E 's/^(skip-log-bin|disable[-_]log[-_]bin).*/log_bin = mysql-bin\\nbinlog_expire_logs_seconds = 259200/' && systemctl restart mysql\"";
     }
 
     /**

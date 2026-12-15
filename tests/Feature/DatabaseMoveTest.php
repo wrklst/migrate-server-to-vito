@@ -1,11 +1,17 @@
 <?php
 
 use App\Enums\Panel;
+use App\Enums\PlanStrategy;
 use App\Enums\Provider;
+use App\Enums\StepType;
 use App\Exceptions\StepBlocked;
 use App\Models\Connection;
+use App\Models\MigrationStep;
 use App\Models\Server;
+use App\Models\Site;
+use App\Services\DatabaseClients;
 use App\Services\DatabaseMove;
+use App\Services\PlanBuilder;
 use Illuminate\Support\Facades\Process;
 
 beforeEach(function () {
@@ -117,4 +123,61 @@ test('every address that talks to the database is known before it moves', functi
 
     // The server itself does not count; another server that reads and writes here does.
     expect((new DatabaseMove)->clients($this->old, Panel::Forge, ['/home/forge/app.example/.env']))->toBe(['10.0.0.4' => 121, '10.0.0.6' => 1]);
+});
+
+test('applications that name the database server are found by any setting that holds its address', function () {
+    $site = Site::factory()->on($this->old)->create(['domain' => 'app.example', 'site_user' => 'forge', 'php_version' => '8.4']);
+    Process::fake(fn () => Process::result("CLIENT app.example /home/forge/app.example/.env /home/forge/app.example/current forge php8.4 yes DB_HOST,DB_HOST_PULSE,\n"));
+
+    $clients = (new DatabaseClients)->find($this->old, Panel::Forge, ['127.0.0.1', 'localhost', '10.0.0.5']);
+
+    expect($clients)->toHaveCount(1)->and($clients[0])->toMatchArray(['domain' => 'app.example', 'app' => '/home/forge/app.example/current', 'php' => 'php8.4', 'keys' => ['DB_HOST', 'DB_HOST_PULSE'], 'cached' => true]);
+    // Every setting whose name holds HOST and whose value is one of the old addresses, quoted or not.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "grep -E '^[A-Z0-9_]*HOST[A-Z0-9_]*='") && str_contains((string) $process->input, '127\.0\.0\.1|localhost|10\.0\.0\.5')
+        && str_contains((string) $process->input, "look 'app.example' '/home/forge/app.example' 'forge' 'php8.4'"));
+});
+
+test('the new address is built into a second configuration cache first, and put in place in one step', function () {
+    $clients = [['domain' => 'app.example', 'env' => '/home/forge/app.example/.env', 'app' => '/home/forge/app.example/current', 'user' => 'forge', 'php' => 'php8.4', 'keys' => ['DB_HOST', 'DB_HOST_PULSE'], 'cached' => true]];
+    $apps = new DatabaseClients;
+
+    Process::fake(fn () => Process::result("PREPARED app.example\n"));
+    $apps->prepare($this->old, Panel::Forge, $clients, '10.0.0.9');
+    // The running application keeps its cache: the new one is written to another file.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "env DB_HOST='10.0.0.9' DB_HOST_PULSE='10.0.0.9' APP_CONFIG_CACHE='/home/forge/app.example/current'/bootstrap/cache/config.vito-migrator.php php8.4 artisan config:cache")
+        && ! str_contains((string) $process->input, 'sed -i'));
+
+    Process::fake(fn () => Process::result("FAILED app.example\n"));
+    expect(fn () => $apps->prepare($this->old, Panel::Forge, $clients, '10.0.0.9'))->toThrow(RuntimeException::class, 'Nothing was changed');
+
+    Process::fake(fn () => Process::result("SWITCHED app.example\n"));
+    expect($apps->switch($this->old, Panel::Forge, $clients, '10.0.0.9'))->toBe(['app.example']);
+    Process::assertRan(function ($process) {
+        $input = (string) $process->input;
+
+        // .env for the next deployment, the cache for now, PHP reloaded as the panel user may, then the workers.
+        return str_contains($input, "sed -i --follow-symlinks -E 's/^(DB_HOST|DB_HOST_PULSE)=.*/\\1=10.0.0.9/' '/home/forge/app.example/.env'")
+            && str_contains($input, "mv -f '/home/forge/app.example/current'/bootstrap/cache/config.vito-migrator.php '/home/forge/app.example/current'/bootstrap/cache/config.php")
+            && str_contains($input, 'sudo -n service php8.4-fpm reload') && str_contains($input, 'artisan horizon:terminate')
+            && strpos($input, 'mv -f') < strpos($input, 'fpm reload') && strpos($input, 'fpm reload') < strpos($input, 'horizon:terminate');
+    });
+});
+
+test('a server with live sites that keep their data in its mysql gets the databases moved first and back last', function () {
+    $standIn = Server::factory()->create(['name' => 'stand-in', 'panel' => Panel::Vito, 'vito_id' => 40, 'ip_address' => '203.0.113.8', 'hetzner_id' => 9, 'hetzner_project' => 'p1']);
+    $this->old->update(['hetzner_id' => 5, 'hetzner_project' => 'p1']);
+    $app = Site::factory()->on($this->old)->create(['domain' => 'app.example', 'site_user' => 'forge', 'forge_id' => 7, 'is_wordpress' => false, 'database_name' => 'app']);
+
+    (new PlanBuilder)->build(PlanStrategy::OfflineVolume, collect([$this->old]), $standIn, ['id' => 3, 'name' => 'Clients'], collect([$app]));
+    $titles = MigrationStep::query()->orderBy('position')->pluck('group_title')->unique()->values()->all();
+    $out = MigrationStep::query()->where('group_title', 'Move the databases of old to stand-in')->orderBy('position')->get();
+    $back = MigrationStep::query()->where('group_title', 'Bring the databases back from stand-in to old')->orderBy('position')->get();
+
+    expect($out->map->type->all())->toBe([StepType::ReplicateDatabase, StepType::SwitchDatabase])
+        ->and($out[0])->source_server_id->toBe($this->old->id)->target_server_id->toBe($standIn->id)
+        ->and($back[0])->source_server_id->toBe($standIn->id)->target_server_id->toBe($this->old->id)
+        // Out before any site goes to the stand-in; back after the server is rebuilt and before the site returns.
+        ->and(array_search('Move the databases of old to stand-in', $titles))->toBeLessThan(array_search('app.example: stand in on stand-in', $titles))
+        ->and(array_search('Bring the databases back from stand-in to old', $titles))->toBeGreaterThan(array_search('Take old offline and rebuild it as a Vito server', $titles))
+        ->and(array_search('Bring the databases back from stand-in to old', $titles))->toBeLessThan(array_search('app.example: restore on old and come back from stand-in', $titles));
 });

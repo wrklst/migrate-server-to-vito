@@ -190,6 +190,14 @@ class HetznerClient extends ApiClient
     }
 
     /**
+     * The address a server has in its private network; null where it is in none.
+     */
+    public function privateAddress(Server $server): ?string
+    {
+        return $this->server($server)['private_net'][0]['ip'] ?? null;
+    }
+
+    /**
      * A server by the ID Hetzner gave it, in the project of the given server.
      *
      * @return array<string, mixed>

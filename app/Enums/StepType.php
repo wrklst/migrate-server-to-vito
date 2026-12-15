@@ -34,6 +34,8 @@ enum StepType: string
     case RemoveVolume = 'remove_volume';
     case CopyLive = 'copy_live';
     case SyncBack = 'sync_back';
+    case ReplicateDatabase = 'replicate_database';
+    case SwitchDatabase = 'switch_database';
 
     public function label(): string
     {
@@ -68,6 +70,8 @@ enum StepType: string
             self::RemoveVolume => 'Delete the volume with the copy of the sites',
             self::CopyLive => 'Copy the running site and what it needs to the stand-in server',
             self::SyncBack => 'Bring the site up to date from the stand-in server',
+            self::ReplicateDatabase => 'Copy the databases to the other server and let it follow',
+            self::SwitchDatabase => 'Let the other server take over the databases',
         };
     }
 

@@ -314,6 +314,14 @@ class VitoClient extends ApiClient
         $this->forServer($server)->post('firewall-rules', ['name' => $name, 'type' => 'allow', 'protocol' => $protocol, 'port' => (string) $port, 'source_any' => true])->throw();
     }
 
+    /**
+     * Open a port for one address only, such as the database for a server of the same private network.
+     */
+    public function allowPortFrom(Server $server, string $name, int $port, string $address, string $protocol = 'tcp'): void
+    {
+        $this->forServer($server)->post('firewall-rules', ['name' => $name, 'type' => 'allow', 'protocol' => $protocol, 'port' => (string) $port, 'source_any' => false, 'source' => $address, 'mask' => '32'])->throw();
+    }
+
     public function disableVhostGeneration(Server $server, int $siteId): void
     {
         $this->forServer($server)->put("sites/{$siteId}/vhost-generation", ['vhost_generation_enabled' => false]);

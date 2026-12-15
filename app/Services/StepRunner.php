@@ -51,6 +51,10 @@ class StepRunner
                 $step->fill(['status' => StepStatus::Waiting, 'output' => 'Saving the site to this machine. Large sites take an hour or more; the result appears here when it is done.'])->save();
             }
 
+            if ($step->type === StepType::ReplicateDatabase && $step->status !== StepStatus::Waiting) {
+                $step->fill(['status' => StepStatus::Waiting, 'output' => 'Copying the databases from server to server while they are in use. The result appears here when the copy is made.'])->save();
+            }
+
             if (in_array($step->type, [StepType::CopyLive, StepType::SyncBack], true)) {
                 $step->fill(['status' => StepStatus::Waiting, 'output' => 'Copying from server to server while the site runs. Some gigabytes take a few minutes; the result appears here when it is done.'])->save();
             }
@@ -82,6 +86,8 @@ class StepRunner
                 StepType::RemoveVolume => $this->removeVolume($step),
                 StepType::CopyLive => $this->copyLive($step),
                 StepType::SyncBack => $this->syncBack($step),
+                StepType::ReplicateDatabase => $this->replicateDatabase($step),
+                StepType::SwitchDatabase => $this->switchDatabase($step),
                 default => throw new StepBlocked('This step is done by hand. Mark it as done once you finished it.'),
             };
 
@@ -589,7 +595,7 @@ class StepRunner
 
         // Two servers that answer for one site share what the site keeps elsewhere, never what it keeps on itself.
         if ($capture->metaValue('database') !== null) {
-            throw new StepBlocked("{$site->domain} keeps its database on {$source->name}. On a stand-in it would write into a copy, and what it wrote there would be lost on the way back. Such a site moves with its server.");
+            throw new StepBlocked("{$site->domain} keeps its database on {$source->name}. On a stand-in it would write into a copy, and what it wrote there would be lost on the way back. Where the plan moves the databases first, finish that and record the settings of the site again; otherwise such a site moves with its server.");
         }
 
         if (($capture->metaValue('docker')['projects'] ?? []) !== []) {
@@ -631,6 +637,191 @@ class StepRunner
         }
 
         return implode("\n", $lines);
+    }
+
+    /**
+     * The addresses two servers have for each other in their private network.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function privateAddresses(Server $source, Server $target): array
+    {
+        $client = HetznerClient::make();
+        $addresses = array_map(fn (Server $server) => $server->hetzner_id === null ? null : $client->privateAddress($server), [$source, $target]);
+
+        if (in_array(null, $addresses, true)) {
+            throw new StepBlocked("{$source->name} and {$target->name} have to be in one private network at Hetzner: the databases travel through it, and the applications reach them through it afterwards.");
+        }
+
+        return $addresses;
+    }
+
+    /**
+     * The configuration files of the sites of a Forge server, where the account for the copy is looked for.
+     *
+     * @return list<string>
+     */
+    private function envFiles(Server $server, Panel $panel): array
+    {
+        return $panel !== Panel::Forge ? [] : Site::query()->where('current_server_id', $server->id)->orderBy('domain')->get()
+            ->map(fn (Site $site) => TransferScript::sitePath(Panel::Forge, $site).'/.env')->all();
+    }
+
+    /**
+     * The servers that use the MySQL of the given one: itself, and every server of the inventory whose address in
+     * the private network has connected to it. An address nobody knows stops the move.
+     *
+     * @return array<int, array{server: Server, panel: Panel, old: list<string>}> By server ID.
+     */
+    private function databaseClients(MigrationStep $step, string $sourceAddress): array
+    {
+        $source = $step->sourceServer;
+        $connected = app(DatabaseMove::class)->clients($source, $step->source_panel, $this->envFiles($source, $step->source_panel));
+        $hetzner = HetznerClient::make();
+        $known = [];
+
+        foreach (Server::query()->whereNotNull('hetzner_id')->where('is_demo', false)->get() as $server) {
+            if (($address = rescue(fn () => $hetzner->privateAddress($server), null, report: false)) !== null) {
+                $known[$address] = $server;
+            }
+        }
+
+        // The target follows the source and is no application.
+        foreach ($known as $address => $server) {
+            if ($server->id === $step->target_server_id) {
+                unset($connected[$address]);
+            }
+        }
+
+        if ($unknown = array_diff(array_keys($connected), array_keys($known))) {
+            throw new StepBlocked('These addresses have connected to the MySQL of '.$source->name.' and belong to no server of the inventory: '.implode(', ', $unknown).'. Whoever they are would keep talking to a server that takes no writes any more. Find out what they are, or restart MySQL once they are gone, and run this step again.');
+        }
+
+        $clients = [$source->id => ['server' => $source, 'panel' => $source->panel, 'old' => ['127.0.0.1', 'localhost', $sourceAddress]]];
+
+        foreach (array_keys($connected) as $address) {
+            $server = $known[$address];
+            $clients[$server->id] ??= ['server' => $server, 'panel' => $server->panel, 'old' => [$sourceAddress]];
+        }
+
+        // Sites that stand in on the target for sites of the source brought the address of the source with them.
+        $clients[$step->target_server_id] ??= ['server' => $step->targetServer, 'panel' => Panel::Vito, 'old' => [$sourceAddress]];
+
+        return $clients;
+    }
+
+    /**
+     * Fill the other server with the databases of this one and let it follow, while everything stays in use.
+     */
+    private function replicateDatabase(MigrationStep $step): string
+    {
+        $source = $step->sourceServer;
+        $target = $step->targetServer;
+
+        if ($target->panel !== Panel::Vito || $target->vito_id === null || $target->vito_status !== 'ready') {
+            throw new StepBlocked("{$target->name} is not ready on Vito yet.");
+        }
+
+        [$sourceAddress, $targetAddress] = $this->privateAddresses($source, $target);
+        $move = app(DatabaseMove::class);
+
+        if (! $step->metaValue('started')) {
+            $lines = $move->start($source, $step->source_panel, $sourceAddress, $target, $targetAddress, $this->envFiles($source, $step->source_panel));
+            $step->mergeMeta(['started' => true, 'lines' => $lines, 'source_address' => $sourceAddress, 'target_address' => $targetAddress]);
+            $step->save();
+        }
+
+        $behind = $move->lag($target);
+
+        if ($behind > 0) {
+            throw new StepNotReady("{$target->name} follows {$source->name} and is {$behind} seconds behind. Check again in a moment.");
+        }
+
+        return implode("\n", [...($step->metaValue('lines') ?? []), "{$target->name} has everything {$source->name} has, and keeps following it. Nothing changed for the applications yet."]);
+    }
+
+    /**
+     * The other server takes over the databases, and every application that used the old address gets the new one.
+     * Writes fail from the moment the source is frozen until an application has its new address: seconds.
+     */
+    private function switchDatabase(MigrationStep $step): string
+    {
+        $source = $step->sourceServer;
+        $target = $step->targetServer;
+        $replicate = $step->sibling(StepType::ReplicateDatabase);
+        $sourceAddress = $replicate?->metaValue('source_address') ?? throw new StepBlocked('The databases were not copied from here.');
+        $targetAddress = (string) $replicate->metaValue('target_address');
+        $move = app(DatabaseMove::class);
+        $apps = app(DatabaseClients::class);
+
+        if (($behind = $move->lag($target)) > 0) {
+            throw new StepNotReady("{$target->name} is {$behind} seconds behind {$source->name}. Nothing was changed. Run this step again in a moment.");
+        }
+
+        // Everybody who talks to the database is found and prepared before anything is frozen.
+        $servers = $this->databaseClients($step, $sourceAddress);
+        $found = [];
+
+        foreach ($servers as $id => $client) {
+            // On a stand-in the sites are guests: they live elsewhere on paper, and are here all the same.
+            $guests = Site::query()->whereIn('id', MigrationStep::query()->where('migration_plan_id', $step->migration_plan_id)->where('type', StepType::CreateSite)
+                ->where('target_server_id', $id)->where('status', StepStatus::Done)->select('site_id'))->get();
+            $sites = Site::query()->where('current_server_id', $id)->get()->merge($guests)->unique('id')->sortBy('domain')->values();
+            $found[$id] = $apps->find($client['server'], $client['panel'], $client['old'], $sites);
+            $apps->prepare($client['server'], $client['panel'], $found[$id], $targetAddress);
+        }
+
+        if (array_sum(array_map('count', $found)) === 0) {
+            throw new StepBlocked("No application was found that names {$source->name} as its database server. Nothing was changed; look at where the applications keep that setting.");
+        }
+
+        // The applications have to get in at the new address, and only they.
+        if (! $step->metaValue('firewall')) {
+            foreach ($servers as $client) {
+                if ($client['server']->id !== $target->id && ($address = rescue(fn () => HetznerClient::make()->privateAddress($client['server']), null, report: false)) !== null) {
+                    VitoClient::make()->allowPortFrom($target, 'MySQL from '.Str::limit($client['server']->name, 30, ''), 3306, $address);
+                }
+            }
+
+            $step->mergeMeta(['firewall' => true]);
+            $step->save();
+        }
+
+        $started = microtime(true);
+        $frozen = $move->takeOver($source, $step->source_panel, $target, $this->envFiles($source, $step->source_panel));
+        $lines = ["{$target->name} took over the databases; {$source->name} was frozen {$frozen} seconds before that and takes no writes any more."];
+        $problems = [];
+
+        foreach ($servers as $id => $client) {
+            if ($found[$id] === []) {
+                continue;
+            }
+
+            try {
+                $switched = $apps->switch($client['server'], $client['panel'], $found[$id], $targetAddress);
+                $lines[] = "{$client['server']->name}: ".implode(', ', $switched).' use the databases on '.$target->name.' now ('.implode(', ', array_unique(array_merge(...array_column($found[$id], 'keys')))).').';
+            } catch (Throwable $exception) {
+                $problems[] = "! {$client['server']->name}: ".$exception->getMessage();
+            }
+        }
+
+        $lines[] = 'From the freeze to the last application: '.round(microtime(true) - $started, 1).' seconds.';
+
+        foreach ($servers as $id => $client) {
+            foreach (rescue(fn () => $apps->verify($client['server'], $client['panel'], $found[$id]), [], report: false) as $domain => $reached) {
+                if (! str_starts_with($reached, $targetAddress.' ') || ! str_ends_with($reached, ' 0')) {
+                    $problems[] = "! {$domain} on {$client['server']->name} does not reach a writable database at {$targetAddress}: {$reached}.";
+                }
+            }
+        }
+
+        $move->cleanUp($source, $step->source_panel);
+
+        if ($problems !== []) {
+            throw new RuntimeException(implode("\n", [...$lines, ...$problems, 'The databases are on '.$target->name.' and writable there; what is named above still has to be put right.']));
+        }
+
+        return implode("\n", [...$lines, 'Every application answered from the new address with a database that takes writes.']);
     }
 
     /**

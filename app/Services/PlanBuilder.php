@@ -225,6 +225,19 @@ class PlanBuilder
                     $standInReady = true;
                 }
 
+                // Sites that keep their data in the MySQL of the server can only be answered elsewhere once that
+                // MySQL is elsewhere too. It moves first, as a whole, and every application is given its new address.
+                $withDatabase = $staying->contains(fn (Site $site) => filled($site->database_name));
+
+                if ($withDatabase) {
+                    $this->addGroup("Move the databases of {$server->name} to {$parking->name}", [StepType::ReplicateDatabase, StepType::SwitchDatabase], [
+                        'source_server_id' => $server->id,
+                        'target_server_id' => $parking->id,
+                        'source_panel' => $server->panel,
+                        'target_panel' => Panel::Vito,
+                    ]);
+                }
+
                 foreach ($staying as $site) {
                     $this->addGroup("{$site->domain}: record its settings", [StepType::CaptureSetup], $attributes($site, $server->panel));
                     $this->addGroup("{$site->domain}: stand in on {$parking->name}", [
@@ -278,6 +291,17 @@ class PlanBuilder
                 'source_panel' => $server->panel,
                 'target_panel' => Panel::Vito,
             ]);
+
+            // The databases come home before the sites do: the sites on the stand-in use them over the private
+            // network for that while, as the sites on this server did the other way round.
+            if ($staying->contains(fn (Site $site) => filled($site->database_name))) {
+                $this->addGroup("Bring the databases back from {$parking->name} to {$server->name}", [StepType::ReplicateDatabase, StepType::SwitchDatabase], [
+                    'source_server_id' => $parking->id,
+                    'target_server_id' => $server->id,
+                    'source_panel' => Panel::Vito,
+                    'target_panel' => Panel::Vito,
+                ]);
+            }
 
             foreach ($groups[$server->id] as $site) {
                 if ($staying->contains('id', $site->id)) {

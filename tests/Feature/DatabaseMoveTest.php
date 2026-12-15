@@ -111,3 +111,10 @@ test('a target that does not catch up does not take over, and the source takes w
     expect(collect($ran)->contains(fn (string $input) => str_contains($input, 'STOP REPLICA')))->toBeFalse()
         ->and(collect($ran)->last())->toContain('SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF');
 });
+
+test('every address that talks to the database is known before it moves', function () {
+    Process::fake(fn () => Process::result("ACCOUNT ok\nCLIENT 127.0.0.1 482668\nCLIENT localhost 298\nCLIENT 10.0.0.4 121\nCLIENT 10.0.0.6 1\n"));
+
+    // The server itself does not count; another server that reads and writes here does.
+    expect((new DatabaseMove)->clients($this->old, Panel::Forge, ['/home/forge/app.example/.env']))->toBe(['10.0.0.4' => 121, '10.0.0.6' => 1]);
+});

@@ -61,6 +61,23 @@ class DatabaseMove
     }
 
     /**
+     * Every address that has connected to the MySQL of the source since it was started, with how often. Whoever
+     * is on this list and is not given the new address keeps talking to a server that no longer takes writes, so a
+     * move is only made when every one of them is known.
+     *
+     * @param  list<string>  $envFiles
+     * @return array<string, int> Address => connections. The server itself is left out.
+     */
+    public function clients(Server $source, Panel $panel, array $envFiles = []): array
+    {
+        $output = $this->onSource($source, $panel, $envFiles, 'q "select concat(\'CLIENT \', host, \' \', total_connections) from performance_schema.hosts where host is not null"');
+        preg_match_all('/^CLIENT (\S+) (\d+)$/m', $output, $found, PREG_SET_ORDER);
+
+        return collect($found)->reject(fn (array $client) => in_array($client[1], ['127.0.0.1', 'localhost', '::1'], true))
+            ->mapWithKeys(fn (array $client) => [$client[1] => (int) $client[2]])->all();
+    }
+
+    /**
      * What the owner of a server runs once, with sudo, where its panel switched the binary log off.
      */
     public static function enableBinaryLog(): string

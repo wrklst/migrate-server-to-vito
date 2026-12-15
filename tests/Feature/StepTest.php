@@ -200,7 +200,7 @@ test('a wordpress site from spinupwp gets its page cache, rules, php settings an
 
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/sites/9/vhost-generation') && $request['vhost_generation_enabled'] === false);
     $ran = fn (string ...$needles) => Process::assertRan(fn ($process) => collect($needles)->every(fn ($needle) => str_contains((string) $process->input, $needle)));
-    $ran('"~*(/cart/|/checkout/)" 1;', '(?:fbclid|utm_[a-z]+)', 'memory_limit = 512M', 'pm.max_children = 20', 'php8.5-imagick');
+    $ran('"~*(/cart/|/checkout/)" 1;', '(?:fbclid|utm_[a-z]+)', 'php_value[memory_limit] = 512M', 'pm.max_children = 20', 'php8.5-imagick');
     $ran('*/5 * * * * cd /home/asite/a.example/ && wp cron event run');
     $ran('location = /xmlrpc.php { deny all; }', 'fastcgi_cache_key "$scheme$request_method$host$asite_cache_uri";', 'client_max_body_size 64m;');
 });

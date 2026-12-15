@@ -369,7 +369,7 @@ test('the restored site is set up from the recorded settings and gets its certif
     // The old server is gone: nothing is read from it, and no DNS record is touched for the certificate.
     Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, '---CRONTAB---'));
     Process::assertRan(fn ($process) => str_contains((string) $process->input, 'certbot certonly --webroot -w /home/shop/shop.example -d shop.example -d www.shop.example'));
-    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'memory_limit = 512M') && str_contains((string) $process->input, '*/5 * * * * cd /home/shop/shop.example/ && wp cron event run'));
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, 'php_value[memory_limit] = 512M') && ! str_contains((string) $process->input, "\nmemory_limit = 512M") && str_contains((string) $process->input, '*/5 * * * * cd /home/shop/shop.example/ && wp cron event run'));
     Http::assertNotSent(fn ($request) => str_contains($request->url(), 'bunny'));
 
     offlineStep(StepType::VerifySite, $this->shop)->fill(['status' => StepStatus::Done])->save();

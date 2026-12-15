@@ -265,7 +265,15 @@ class VitoSiteSetup
      */
     private function baseScript(Site $site, string $user, string $path, string $php, array $probe, ?array $cache): string
     {
-        $ini = collect($probe['ini'])->filter(fn ($value) => $value !== false && $value !== '')->map(fn ($value, $key) => "{$key} = {$value}")->implode("\n");
+        // What PHP allows a request belongs to the pool of the site. A file in conf.d is read by every pool of the
+        // server, and the last file wins: the settings of one site would be those of all. Only what the PHP
+        // master process holds once for everybody, the opcode cache, is said there.
+        $settings = collect($probe['ini'])->filter(fn ($value) => $value !== false && $value !== '');
+        $ini = $settings->filter(fn ($value, $key) => str_starts_with((string) $key, 'opcache.'))->map(fn ($value, $key) => "{$key} = {$value}")->implode("\n");
+        $ofPool = $settings->reject(fn ($value, $key) => str_starts_with((string) $key, 'opcache.') || preg_match('/^[a-z0-9_.]+$/', (string) $key) !== 1);
+        $poolKeys = $ofPool->keys()->map(fn ($key) => preg_quote((string) $key, '/'))->implode('|') ?: 'none';
+        $poolValues = $ofPool->map(fn ($value, $key) => "php_value[{$key}] = {$value}")->implode("\n");
+        $memory = (string) ($ofPool['memory_limit'] ?? '');
         $pm = $probe['pm'] === 'static' ? 'static' : 'dynamic';
         $children = max(5, (int) $probe['children']);
         $modules = implode(' ', array_map(fn (string $module) => "php{$php}-".str_replace('_', '-', $module), array_filter($probe['modules'], fn (string $module) => preg_match('/^[a-z0-9_]+$/', $module) === 1)));
@@ -298,13 +306,23 @@ class VitoSiteSetup
         command -v wp >/dev/null || { curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x /usr/local/bin/wp; }
 
         cat > /etc/php/{$php}/mods-available/{$user}.ini <<'INI'
-        ; Settings {$site->domain} ran with on its SpinupWP server.
+        ; The opcode cache as {$site->domain} had it on its old server. Held once by PHP for every site of this server.
         {$ini}
         INI
         ln -sf /etc/php/{$php}/mods-available/{$user}.ini /etc/php/{$php}/fpm/conf.d/99-{$user}.ini
 
         POOL=/etc/php/{$php}/fpm/pool.d/{$user}.conf
         sed -i -E 's/^pm = .*/pm = {$pm}/; s/^pm.max_children = .*/pm.max_children = {$children}/' \$POOL
+        # The settings of the site, in its pool. Memory somebody raised for the site since is not taken back.
+        megabytes() { case "\$1" in *G|*g) echo \$(( \${1%[Gg]} * 1024 ));; *M|*m) echo \${1%[Mm]};; -1) echo 999999;; *) echo 0;; esac; }
+        HAS=\$(grep -m1 -E '^php_(admin_)?value\[memory_limit\]' \$POOL | cut -d= -f2 | tr -d ' ')
+        sed -i -E '/^php_(admin_)?value\[({$poolKeys})\]/d' \$POOL
+        cat >> \$POOL <<'POOLVALUES'
+        {$poolValues}
+        POOLVALUES
+        if [ -n "\$HAS" ] && [ -n "{$memory}" ] && [ "\$(megabytes "\$HAS")" -gt "\$(megabytes "{$memory}")" ]; then
+            sed -i -E "s/^php_value\\[memory_limit\\] = .*/php_value[memory_limit] = \$HAS/" \$POOL
+        fi
         # No open_basedir, as on SpinupWP: WordPress plugins resolve paths outside the home directory.
         sed -i '/^php_admin_value\\[open_basedir\\]/d' \$POOL
         # SpinupWP's own plugin sends WordPress' debug log where this names, out of reach of the web. Without it

@@ -73,7 +73,11 @@ class DatabaseDiscovery
 
         $connection = $value('DB_CONNECTION') ?? 'mysql';
 
-        if (! in_array($connection, ['mysql', 'mariadb'], true) || blank($value('DB_DATABASE'))) {
+        // An application may name its connection itself ("tenant"); only what is known to be another kind of
+        // database is not MySQL. Whether the database answers is read below.
+        $other = in_array($connection, ['pgsql', 'postgres', 'postgresql', 'sqlsrv', 'mongodb', 'sqlite', 'null', 'oracle', 'dynamodb'], true);
+
+        if ($other || blank($value('DB_DATABASE'))) {
             return in_array($connection, ['mysql', 'mariadb', 'sqlite', 'null'], true) || blank($value('DB_DATABASE')) ? null
                 : throw new RuntimeException("{$site->domain} uses a {$connection} database, which the migration does not carry over yet.");
         }

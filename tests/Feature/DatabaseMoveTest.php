@@ -225,3 +225,22 @@ test('the target runs with the settings of the source before it takes over, and 
     $runner = (string) file_get_contents(app_path('Services/StepRunner.php'));
     expect(strpos($runner, 'carrySettings('))->toBeLessThan(strpos($runner, '$move->takeOver('));
 });
+
+test('the way to the new address is open and proven before a configuration is built with it', function () {
+    $answer = "REACHES\n";
+    Process::fake(function () use (&$answer) {
+        return Process::result($answer);
+    });
+
+    expect(app(DatabaseClients::class)->reaches($this->old, Panel::Forge, '10.0.0.9'))->toBeTrue();
+    Process::assertRan(fn ($process) => str_contains($process->command, 'forge@203.0.113.1') && str_contains((string) $process->input, "/dev/tcp/''10.0.0.9''/3306"));
+    $answer = '';
+    expect(app(DatabaseClients::class)->reaches($this->old, Panel::Forge, '10.0.0.9'))->toBeFalse();
+
+    // An application that asks its database when it starts could not be prepared otherwise.
+    $runner = (string) file_get_contents(app_path('Services/StepRunner.php'));
+    $step = substr($runner, (int) strpos($runner, 'private function switchDatabase('));
+    expect(strpos($step, 'allowPortFrom('))->toBeLessThan(strpos($step, '$apps->reaches('))
+        ->and(strpos($step, '$apps->reaches('))->toBeLessThan(strpos($step, '$apps->prepare('))
+        ->and(strpos($step, '$apps->prepare('))->toBeLessThan(strpos($step, '$move->takeOver('));
+});

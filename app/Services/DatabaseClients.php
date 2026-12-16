@@ -72,6 +72,16 @@ class DatabaseClients
     }
 
     /**
+     * Whether a server gets through to MySQL at the given address, asked for up to a minute.
+     */
+    public function reaches(Server $server, Panel $panel, string $address): bool
+    {
+        $host = escapeshellarg($address);
+
+        return str_contains($this->run($server, $panel, "for i in \$(seq 1 15); do timeout 3 bash -c 'exec 3<>/dev/tcp/'{$host}'/3306' 2> /dev/null && { echo REACHES; break; }; sleep 2; done; true"), 'REACHES');
+    }
+
+    /**
      * Build the cached configuration each application will have with the new address, next to the one in use.
      * Nothing changes for the running application.
      *

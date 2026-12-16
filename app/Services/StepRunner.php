@@ -798,6 +798,26 @@ class StepRunner
 
         // Everybody who talks to the database is found and prepared before anything is frozen.
         $servers = $this->databaseClients($step, $sourceAddress);
+        // The applications have to get in at the new address, and only they. They do before anything is prepared: an
+        // application may ask its database when it starts, also while its configuration is built. Until it takes over,
+        // the target answers questions and takes no writes.
+        if (! $step->metaValue('firewall')) {
+            foreach ($servers as $client) {
+                if ($client['server']->id !== $target->id && ($address = rescue(fn () => HetznerClient::make()->privateAddress($client['server']), null, report: false)) !== null) {
+                    VitoClient::make()->allowPortFrom($target, 'MySQL from '.Str::limit($client['server']->name, 30, ''), 3306, $address);
+                }
+            }
+
+            $step->mergeMeta(['firewall' => true]);
+            $step->save();
+        }
+
+        foreach ($servers as $id => $client) {
+            if ($id !== $target->id && ! $apps->reaches($client['server'], $client['panel'], $targetAddress)) {
+                throw new StepNotReady("{$client['server']->name} does not reach MySQL on {$target->name} at {$targetAddress} yet. The rule of the firewall was asked for in Vito and can take a moment. Nothing was changed. Run this step again.");
+            }
+        }
+
         $found = [];
 
         foreach ($servers as $id => $client) {
@@ -811,18 +831,6 @@ class StepRunner
 
         if (array_sum(array_map('count', $found)) === 0) {
             throw new StepBlocked("No application was found that names {$source->name} as its database server. Nothing was changed; look at where the applications keep that setting.");
-        }
-
-        // The applications have to get in at the new address, and only they.
-        if (! $step->metaValue('firewall')) {
-            foreach ($servers as $client) {
-                if ($client['server']->id !== $target->id && ($address = rescue(fn () => HetznerClient::make()->privateAddress($client['server']), null, report: false)) !== null) {
-                    VitoClient::make()->allowPortFrom($target, 'MySQL from '.Str::limit($client['server']->name, 30, ''), 3306, $address);
-                }
-            }
-
-            $step->mergeMeta(['firewall' => true]);
-            $step->save();
         }
 
         $started = microtime(true);

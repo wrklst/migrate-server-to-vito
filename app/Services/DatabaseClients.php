@@ -170,7 +170,10 @@ class DatabaseClients
         $lines = [];
 
         foreach ($clients as $client) {
-            $ask = 'cd '.escapeshellarg($client['app'])." && {$client['php']} artisan tinker --execute='echo \"REACHED \".DB::connection()->getConfig(\"host\").\" \".DB::selectOne(\"select @@hostname h, @@read_only r\")->h.\" \".DB::selectOne(\"select @@super_read_only r\")->r;' 2>&1 | grep -m1 REACHED || echo 'REACHED nothing'";
+            // The default connection of an application with a database per tenant names no database while no tenant is
+            // known. Where it does not answer, the others at the same server are asked.
+            $code = 'foreach (array_unique([config("database.default"), ...array_keys(config("database.connections"))]) as $n) { if (! in_array(config("database.connections.$n.driver"), ["mysql", "mariadb"], true)) { continue; } try { $r = DB::connection($n)->selectOne("select @@hostname h, @@super_read_only r"); echo "REACHED ".DB::connection($n)->getConfig("host")." ".$r->h." ".$r->r; break; } catch (Throwable $e) { if (! str_contains($e->getMessage(), "[1049]")) { break; } } }';
+            $ask = 'cd '.escapeshellarg($client['app'])." && {$client['php']} artisan tinker --execute=".escapeshellarg($code)." 2>&1 | grep -m1 -o 'REACHED .*' || echo 'REACHED nothing'";
             $lines[] = 'echo '.escapeshellarg("ASKED {$client['domain']}").' $('.($panel === Panel::Forge ? $ask : 'sudo -u '.escapeshellarg($client['user']).' bash -c '.escapeshellarg($ask)).')';
         }
 

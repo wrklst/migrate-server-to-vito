@@ -772,6 +772,42 @@ class StepRunner
     }
 
     /**
+     * The applications that do not reach a writable database at the given address, one line each.
+     *
+     * @param  array<int, array{0: Server, 1: Panel}>  $servers
+     * @param  array<int, list<array<string, mixed>>>  $found
+     * @return list<string>
+     */
+    private function notReaching(array $servers, array $found, string $address): array
+    {
+        $problems = [];
+
+        foreach ($servers as $id => [$server, $panel]) {
+            $asked = $found[$id] ?? [];
+            $answers = $asked === [] ? [] : rescue(fn () => app(DatabaseClients::class)->verify($server, $panel, $asked), [], report: false);
+
+            foreach ($asked as $client) {
+                $reached = $answers[$client['domain']] ?? 'no answer';
+
+                if (! str_starts_with($reached, "{$address} ") || ! str_ends_with($reached, ' 0')) {
+                    $problems[] = "! {$client['domain']} on {$server->name} does not reach a writable database at {$address}: {$reached}.";
+                }
+            }
+        }
+
+        return $problems;
+    }
+
+    /**
+     * @param  array<int, mixed>  $clients  Keyed by the ID of the server.
+     * @return array<int, array{0: Server, 1: Panel}>
+     */
+    private function databaseServers(array $clients): array
+    {
+        return Server::query()->whereIn('id', array_keys($clients))->get()->mapWithKeys(fn (Server $server) => [$server->id => [$server, $server->panel]])->all();
+    }
+
+    /**
      * The other server takes over the databases, and every application that used the old address gets the new one.
      * Writes fail from the moment the source is frozen until an application has its new address: seconds.
      */
@@ -784,6 +820,15 @@ class StepRunner
         $targetAddress = (string) $replicate->metaValue('target_address');
         $move = app(DatabaseMove::class);
         $apps = app(DatabaseClients::class);
+
+        // The databases moved, and an application did not answer as it should: ask again, switch nothing twice.
+        if (($switched = $step->metaValue('switched')) !== null) {
+            if ($wrong = $this->notReaching($this->databaseServers($switched['clients']), $switched['clients'], $targetAddress)) {
+                throw new RuntimeException(implode("\n", [...$switched['lines'], ...$wrong, "The databases are on {$target->name} and writable there; what is named above still has to be put right."]));
+            }
+
+            return implode("\n", [...$switched['lines'], 'Every application answered from the new address with a database that takes writes.']);
+        }
 
         if (($behind = $move->lag($target)) > 0) {
             throw new StepNotReady("{$target->name} is {$behind} seconds behind {$source->name}. Nothing was changed. Run this step again in a moment.");
@@ -853,13 +898,9 @@ class StepRunner
 
         $lines[] = 'From the freeze to the last application: '.round(microtime(true) - $started, 1).' seconds.';
 
-        foreach ($servers as $id => $client) {
-            foreach (rescue(fn () => $apps->verify($client['server'], $client['panel'], $found[$id]), [], report: false) as $domain => $reached) {
-                if (! str_starts_with($reached, $targetAddress.' ') || ! str_ends_with($reached, ' 0')) {
-                    $problems[] = "! {$domain} on {$client['server']->name} does not reach a writable database at {$targetAddress}: {$reached}.";
-                }
-            }
-        }
+        $step->mergeMeta(['switched' => ['clients' => $found, 'lines' => $lines]]);
+        $step->save();
+        $problems = [...$problems, ...$this->notReaching(array_map(fn (array $client) => [$client['server'], $client['panel']], $servers), $found, $targetAddress)];
 
         $move->cleanUp($source, $step->source_panel, $target);
 

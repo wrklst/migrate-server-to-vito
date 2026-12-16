@@ -3,9 +3,11 @@
 use App\Enums\Panel;
 use App\Enums\PlanStrategy;
 use App\Enums\Provider;
+use App\Enums\StepStatus;
 use App\Enums\StepType;
 use App\Exceptions\StepBlocked;
 use App\Models\Connection;
+use App\Models\MigrationPlan;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
@@ -254,4 +256,24 @@ test('the name of a firewall rule fits what vito accepts', function () {
     VitoClient::make()->allowPortFrom($this->new, 'DB 255.255.255.255 and more', 3306, '10.0.0.5');
 
     Http::assertSent(fn ($request) => $request['name'] === 'DB 255.255.255.255' && $request['source'] === '10.0.0.5' && $request['source_any'] === false);
+});
+
+test('after the databases moved a second run only asks the applications again, and switches nothing twice', function () {
+    $plan = MigrationPlan::query()->create(['strategy' => PlanStrategy::OfflineVolume]);
+    $attributes = ['migration_plan_id' => $plan->id, 'group_key' => 'db', 'group_title' => 'db', 'round' => 1, 'round_title' => 'r', 'source_server_id' => $this->old->id, 'target_server_id' => $this->new->id, 'source_panel' => Panel::Forge, 'target_panel' => Panel::Vito];
+    MigrationStep::query()->create([...$attributes, 'type' => StepType::ReplicateDatabase, 'position' => 1, 'status' => StepStatus::Done, 'meta' => ['source_address' => '10.0.0.5', 'target_address' => '10.0.0.9']]);
+    $client = ['domain' => 'app.example', 'env' => '/home/forge/app.example/.env', 'app' => '/home/forge/app.example/current', 'user' => 'forge', 'php' => 'php8.5', 'keys' => ['DB_HOST'], 'cached' => true];
+    $step = MigrationStep::query()->create([...$attributes, 'type' => StepType::SwitchDatabase, 'position' => 2, 'status' => StepStatus::Failed, 'meta' => ['switched' => ['clients' => [$this->old->id => [$client]], 'lines' => ['new took over the databases']]]]);
+
+    $answer = 'REACHED nothing';
+    Process::fake(function () use (&$answer) {
+        return Process::result("ASKED app.example {$answer}\n");
+    });
+    $this->post(route('steps.run', $step));
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('app.example on old does not reach a writable database at 10.0.0.9');
+
+    $answer = 'REACHED 10.0.0.9 new 0';
+    $this->post(route('steps.run', $step));
+    expect($step->refresh())->status->toBe(StepStatus::Done)->output->toContain('Every application answered from the new address');
+    Process::assertNotRan(fn ($process) => str_contains((string) $process->input, 'super_read_only = ON') || str_contains((string) $process->input, 'horizon:terminate'));
 });

@@ -15,7 +15,7 @@ use Illuminate\Support\Facades\Process;
 
 /**
  * Sets up the backups of every site of a Vito server: its files and its databases in one archive, taken every night
- * and kept as daily, weekly, monthly and yearly backups.
+ * and kept for as long as the plugin is set to.
  *
  * Vito's API has no endpoints for backups, and its own backups fail on sites that change while they are packed. The
  * backups are taken by the plugin "Backup Policies"
@@ -23,9 +23,6 @@ use Illuminate\Support\Facades\Process;
  */
 class VitoBackups
 {
-    /** How many backups are kept, unless set otherwise with the Vito connection; no yearly number keeps one of every year. */
-    public const array POLICY = ['daily' => 7, 'weekly' => 4, 'monthly' => 12];
-
     /**
      * @return list<string> What was done, one line per site.
      */
@@ -62,7 +59,6 @@ class VitoBackups
                 'databases' => $database === null ? null : [$database],
                 'excludes' => $site === null ? null : (self::cacheDirectories($site) ?: null),
                 'run' => $had === null ? true : null,
-                ...self::POLICY,
             ], fn (mixed $value) => $value !== null));
 
             if ($site !== null && ($left = self::cacheDirectories($site)) !== []) {

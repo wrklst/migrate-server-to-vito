@@ -528,7 +528,7 @@ test('every site of a server is backed up through the plugin, files and database
     expect($step->output)->toContain('The AWS CLI was installed on the server');
     Process::assertRan(fn ($process) => is_array($process->command) && in_array('vito@203.0.113.9', $process->command) && str_contains((string) $process->input, 'awscli-exe-linux'));
 
-    Http::assertSent(fn ($request) => $request->method() === 'PUT' && str_ends_with($request->url(), '/site-backups/sites/9') && $request['storage'] === 4 && $request['databases'] === ['shop_db'] && $request['run'] === true && $request['daily'] === 7 && $request['weekly'] === 4 && $request['monthly'] === 12 && ! isset($request['yearly']));
+    Http::assertSent(fn ($request) => $request->method() === 'PUT' && str_ends_with($request->url(), '/site-backups/sites/9') && $request['storage'] === 4 && $request['databases'] === ['shop_db'] && $request['run'] === true && ! isset($request['daily']) && ! isset($request['yearly']));
     Http::assertSent(fn ($request) => str_ends_with($request->url(), '/site-backups/sites/10') && ! isset($request['databases']) && ! isset($request['run']));
 });
 

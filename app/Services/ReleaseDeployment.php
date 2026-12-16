@@ -152,7 +152,7 @@ class ReleaseDeployment
         foreach ($shared as $item) {
             $name = rtrim($item, '/');
             $from = $sources[$name] ?? $name;
-            $lines[] = "if [ -e \"{$staged}/{$from}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$name}\")\" && rm -rf \"{$base}/shared/{$name}\" && mv \"{$staged}/{$from}\" \"{$base}/shared/{$name}\"; fi";
+            $lines[] = "if [ -e \"{$staged}/{$from}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$from}\")\" && rm -rf \"{$base}/shared/{$from}\" && mv \"{$staged}/{$from}\" \"{$base}/shared/{$from}\"; fi";
         }
 
         // An .env that names a file of the installation by its full path, such as an SQLite database in the storage
@@ -162,7 +162,7 @@ class ReleaseDeployment
             $lines[] = "if [ -f {$base}/shared/.env ]; then sed -i -E -e 's#{$old}/(current|releases/[0-9A-Za-z_.-]+)\\b#{$base}/current#g' -e 's#{$old}/#{$base}/shared/#g' {$base}/shared/.env; fi";
         }
 
-        return implode("\n", [...$lines, self::linkCommands($shared, $release, $base),
+        return implode("\n", [...$lines, self::linkCommands($shared, $release, $base, $sources),
             // What else somebody put beside the releases is kept, out of the way of the site.
             "rm -rf {$staged}/releases {$staged}/current",
             "if [ -n \"\$(ls -A {$staged})\" ]; then rm -rf {$base}/from-old-server && mv {$staged} {$base}/from-old-server && chmod 700 {$base}/from-old-server; else rm -rf {$staged}; fi",
@@ -317,20 +317,24 @@ class ReleaseDeployment
      *
      * @param  list<string>  $shared
      */
-    public static function script(string $commands, array $shared, string $after = ''): string
+    public static function script(string $commands, array $shared, string $after = '', array $sources = []): string
     {
+        // Forge's name for the directory beside the releases is the shared directory here. What the script links into
+        // the release from there itself is left to it: it may put files of the repository there first.
+        $root = str_contains($commands.$after, 'FORGE_SITE_ROOT') ? "\nexport FORGE_SITE_ROOT=\"\$BASE/shared\"" : '';
+        $shared = array_values(array_filter($shared, fn (string $item) => ! isset($sources[rtrim($item, '/')]) || ! str_contains($commands, '$FORGE_SITE_ROOT/'.$sources[rtrim($item, '/')])));
         $after = trim(str_replace("\r", '', $after));
         $afterwards = $after === '' ? '' : "\n\n# After the switch, in the release that is live now.\ncd \"\$BASE/current\"\n{$after}";
         $directory = self::DIRECTORY;
         $keep = self::KEEP;
         $commands = trim(str_replace("\r", '', $commands));
-        $links = self::linkCommands($shared, '$RELEASE');
+        $links = self::linkCommands($shared, '$RELEASE', sources: $sources);
 
         return <<<BASH
         # Written by the Vito migrator. Every deployment is built in its own directory and goes live by switching
         # one link, so requests are answered by the old release until the new one is complete.
         BASE="\$SITE_PATH/{$directory}"
-        RELEASE="\$BASE/releases/\$(date +%Y%m%d%H%M%S)"
+        RELEASE="\$BASE/releases/\$(date +%Y%m%d%H%M%S)"{$root}
 
         cd "\$SITE_PATH"
         git fetch origin "\$BRANCH"
@@ -361,17 +365,19 @@ class ReleaseDeployment
      *
      * @param  list<string>  $shared
      */
-    public static function linkCommands(array $shared, string $release, string $base = '$BASE'): string
+    public static function linkCommands(array $shared, string $release, string $base = '$BASE', array $sources = []): string
     {
         $lines = [];
 
         foreach ($shared as $path) {
             $name = rtrim($path, '/');
+            // Beside the releases it can have another name than in them.
+            $kept = $sources[$name] ?? $name;
 
             // A shared directory always exists; a shared file is only linked where the installation has it.
             $lines[] = str_ends_with($path, '/')
-                ? "mkdir -p \"{$base}/shared/{$name}\" \"\$(dirname \"{$release}/{$name}\")\" && rm -rf \"{$release}/{$name}\" && ln -sfn \"{$base}/shared/{$name}\" \"{$release}/{$name}\""
-                : "if [ -e \"{$base}/shared/{$name}\" ]; then mkdir -p \"\$(dirname \"{$release}/{$name}\")\" && rm -rf \"{$release}/{$name}\" && ln -sfn \"{$base}/shared/{$name}\" \"{$release}/{$name}\"; fi";
+                ? "mkdir -p \"{$base}/shared/{$kept}\" \"\$(dirname \"{$release}/{$name}\")\" && rm -rf \"{$release}/{$name}\" && ln -sfn \"{$base}/shared/{$kept}\" \"{$release}/{$name}\""
+                : "if [ -e \"{$base}/shared/{$kept}\" ]; then mkdir -p \"\$(dirname \"{$release}/{$name}\")\" && rm -rf \"{$release}/{$name}\" && ln -sfn \"{$base}/shared/{$kept}\" \"{$release}/{$name}\"; fi";
         }
 
         return $lines === [] ? 'true' : implode("\n", $lines);

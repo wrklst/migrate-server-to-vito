@@ -286,7 +286,7 @@ class StepRunner
             $forgeRelease = $release !== null && ($git['forge'] ?? false) ? ForgeScripts::release($site, (string) ($git['deploy_script'] ?? '')) : null;
 
             $translated = match (true) {
-                $forgeRelease !== null => ['script' => ReleaseDeployment::script($forgeRelease['build'], $release['shared'], $forgeRelease['after']), 'notes' => $forgeRelease['notes']],
+                $forgeRelease !== null => ['script' => ReleaseDeployment::script($forgeRelease['build'], $release['shared'], $forgeRelease['after'], $release['sources'] ?? []), 'notes' => $forgeRelease['notes']],
                 (bool) ($git['forge'] ?? false) => ForgeScripts::deployment($site, (string) ($git['deploy_script'] ?? '')),
                 $release !== null => ['script' => ReleaseDeployment::script((string) ($git['deploy_script'] ?? ''), $release['shared']), 'notes' => []],
                 default => ['script' => trim("cd \$SITE_PATH\ngit pull origin \$BRANCH\n".trim((string) ($git['deploy_script'] ?? ''))), 'notes' => []],
@@ -934,6 +934,8 @@ class StepRunner
                 $base = (string) preg_replace('#/'.preg_quote(ReleaseDeployment::DIRECTORY, '#').'/current$#', '', $served);
 
                 return [
+                    'domain' => $site->domain,
+                    'served' => $served,
                     'directory' => $old,
                     'paths' => $base !== $served ? ["{$old}/current" => $served, "{$old}/releases" => $base.'/'.ReleaseDeployment::DIRECTORY.'/releases', "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$served}/"],
                     'socket' => "/run/php/php{$php}-fpm-{$user}.sock",
@@ -1069,6 +1071,7 @@ class StepRunner
         }
 
         $files = app(LiveCopy::class)->syncBack($step->sourceServer, $step->targetServer, $path);
+        app(VitoSiteSetup::class)->bridge($step->site, $step->targetServer, $created?->metaValue('user', $step->site->systemUser()) ?? $step->site->systemUser(), (string) $this->servedFrom($step, $created), $this->neighbours($step));
 
         // As on the stand-in: the background processes run before DNS comes back, so the site can be looked at
         // with them and no job waits for them afterwards. Their queues are on the server they run on.

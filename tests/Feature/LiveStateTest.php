@@ -471,6 +471,7 @@ test('what lies beside the releases of a forge site comes to its place or is kep
         // The link in the release has another name than the directory beside the releases.
         ->and(File::get("{$path}/.deploy/current/public/videos/a.mp4"))->toBe('film')
         ->and(is_link("{$path}/.deploy/releases/initial/public/videos"))->toBeTrue()
+        ->and(File::get("{$path}/.deploy/shared/videos/a.mp4"))->toBe('film')
         ->and(File::get("{$path}/.deploy/shared/.env"))->toBe('A=1')
         ->and(File::get("{$path}/.deploy/from-old-server/.env.before"))->toBe('A=0')
         ->and(is_dir($staged))->toBeFalse();
@@ -515,4 +516,31 @@ test('a pool that may only read the releases of a site may read them where they 
 
     expect(str_replace(array_keys($paths), array_values($paths), 'open_basedir = /home/forge/app.example/releases/:/home/forge/app.example/current/x:/home/forge/app.example/storage'))
         ->toBe('open_basedir = /home/appexample/app.example/.deploy/releases/:/home/appexample/app.example/.deploy/current/x:/home/appexample/app.example/.deploy/shared/storage');
+});
+
+test('a deploy script that fills the directory beside the releases itself finds it in the shared one', function () {
+    $build = "mkdir -p \"\$FORGE_SITE_ROOT/videos/posters\"\nln -s \"\$FORGE_SITE_ROOT/videos\" \"\$RELEASE/public/videos\"";
+    $script = ReleaseDeployment::script($build, ['.env', 'public/videos/'], '', ['public/videos' => 'videos']);
+
+    expect($script)->toContain('export FORGE_SITE_ROOT="$BASE/shared"')->toContain('$BASE/shared/.env')
+        // Linked by the script, not before it: it copies files of the repository there first.
+        ->not->toContain('"$BASE/shared/videos" "$RELEASE/public/videos"')
+        ->and(ReleaseDeployment::script('true', ['public/videos/'], '', ['public/videos' => 'videos']))->toContain('ln -sfn "$BASE/shared/videos" "$RELEASE/public/videos"')->not->toContain('FORGE_SITE_ROOT');
+});
+
+test('an application that runs commands of another one does so as the user of that one, through one program', function () {
+    $other = [['domain' => 'app.example', 'served' => '/home/appexample/app.example/.deploy/current', 'directory' => '/home/forge/app.example', 'paths' => [], 'socket' => 's', 'user' => 'appexample']];
+    $answer = "bridged\n";
+    Process::fake(function () use (&$answer) {
+        return Process::result($answer);
+    });
+    $bridge = fn () => app(VitoSiteSetup::class)->bridge($this->mail, $this->standIn, 'mailexample', '/home/mailexample/mail.example/.deploy/current', $other);
+
+    expect($bridge()[0])->toContain('as the user appexample');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "mailexample ALL=(appexample) NOPASSWD: /usr/local/bin/vito-artisan-app.example'")
+        && str_contains((string) $process->input, "\n#!/bin/bash\n") && str_contains((string) $process->input, 'visudo -cqf') && str_contains((string) $process->input, 'exec /usr/bin/php8.5 artisan "$@"'));
+    $answer = "none\n";
+    expect($bridge())->toBe([]);
+    $answer = "failed\n";
+    expect($bridge()[0])->toStartWith('! ');
 });

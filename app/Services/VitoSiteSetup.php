@@ -93,6 +93,7 @@ class VitoSiteSetup
         }
 
         $lines[] = self::unreadableLine($this->unreadable($target, $root));
+        $lines = [...$lines, ...$this->bridge($site, $target, $user, $path, $neighbours)];
 
         // A PHP site whose vhost holds rules somebody wrote keeps them.
         if ($probe['custom_vhost'] ?? false) {
@@ -1059,6 +1060,73 @@ class VitoSiteSetup
             str_ends_with($state, 'failed') => '! The application names the certificate of its domain in its .env, and its user could not be given a copy. What it signs with it fails.',
             default => null,
         };
+    }
+
+    /**
+     * Two applications that ran as one user on the old server and as one user each here: where one runs artisan
+     * commands of the other, it named the directory of the other in its .env. It gets a directory of its own with
+     * nothing but an `artisan` that runs the command as the user of the other application, which it may do for that
+     * program alone. The other one may write where this one keeps its files: results of such commands go there.
+     *
+     * @param  list<array<string, mixed>>  $neighbours
+     * @return list<string>
+     */
+    public function bridge(Site $site, Server $target, string $user, string $path, array $neighbours): array
+    {
+        $lines = [];
+        $php = VitoServices::phpVersion();
+
+        foreach ($neighbours as $other) {
+            $old = preg_quote($other['directory'], '#');
+            $name = preg_replace('/[^A-Za-z0-9-]/', '-', "{$site->domain}-{$other['domain']}");
+            $program = "/usr/local/bin/vito-artisan-{$other['domain']}";
+
+            $state = trim($this->root($target, <<<BASH
+            ENV=\$(readlink -f {$path}/.env 2> /dev/null); [ -f "\$ENV" ] || { echo none; exit 0; }
+            H=\$(eval echo ~{$user}); SHIM=\$H/neighbours/{$other['domain']}
+            grep -qE "^[A-Z0-9_]+=[\"']?({$old}|\$SHIM)/" "\$ENV" || { echo none; exit 0; }
+            [ -f {$other['served']}/artisan ] || { echo missing; exit 0; }
+            cat > {$program} <<'PROGRAM'
+            #!/bin/bash
+            # Written by the Vito migrator: artisan of {$other['domain']}, for applications that may run it as its user.
+            umask 0002
+            cd {$other['served']} && exec /usr/bin/php{$php} artisan "\$@"
+            PROGRAM
+            chmod 755 {$program} && chown root:root {$program}
+            echo '{$user} ALL=({$other['user']}) NOPASSWD: {$program}' > /etc/sudoers.d/{$name}.new
+            chmod 440 /etc/sudoers.d/{$name}.new
+            visudo -cqf /etc/sudoers.d/{$name}.new > /dev/null 2>&1 || { rm -f /etc/sudoers.d/{$name}.new; echo failed; exit 0; }
+            mv /etc/sudoers.d/{$name}.new /etc/sudoers.d/{$name}
+            install -d -o {$user} -g {$user} -m 750 "\$H/neighbours" "\$SHIM"
+            cat > "\$SHIM/artisan" <<'SHIM'
+            <?php
+            // Written by the Vito migrator: runs artisan of {$other['domain']} as the user of that application.
+            pcntl_exec('/usr/bin/sudo', ['-n', '-u', '{$other['user']}', '{$program}', ...array_slice(\$argv, 1)]);
+            fwrite(STDERR, "artisan of {$other['domain']} could not be started\\n");
+            exit(1);
+            SHIM
+            chown {$user}:{$user} "\$SHIM/artisan"
+            command -v setfacl > /dev/null 2>&1 || apt-get install -y -q acl > /dev/null 2>&1
+            STORE=\$(readlink -f {$path}/storage); D=\$STORE
+            while [ "\$D" != /home ] && [ "\$D" != / ]; do setfacl -m u:{$other['user']}:x "\$D"; D=\$(dirname "\$D"); done
+            [ -d "\$STORE/app" ] && setfacl -R -m u:{$other['user']}:rwX,d:u:{$other['user']}:rwX,d:u:{$user}:rwX "\$STORE/app"
+            if grep -qE "^[A-Z0-9_]+=[\"']?{$old}/" "\$ENV"; then
+                sed -i -E "s#^([A-Z0-9_]+=[\"']?){$old}(/current)?/#\\1\$SHIM/#" "\$ENV"
+                [ -f {$path}/bootstrap/cache/config.php ] && sudo -u {$user} bash -c "cd {$path} && php{$php} artisan config:cache" > /dev/null 2>&1
+                systemctl reload php{$php}-fpm
+            fi
+            sudo -u {$user} php{$php} "\$SHIM/artisan" --version 2> /dev/null | grep -q Laravel && echo bridged || echo failed
+            BASH));
+
+            $lines[] = match (true) {
+                str_ends_with($state, 'bridged') => "{$site->domain} runs commands of {$other['domain']}: it does so through {$program}, as the user {$other['user']}, as before under one user.",
+                str_ends_with($state, 'missing') => "! {$site->domain} runs commands of {$other['domain']}, which is not in place here yet. Set that site up, then run this step again.",
+                str_ends_with($state, 'failed') => "! {$site->domain} runs commands of {$other['domain']}, and that does not work here. Look at {$program} and /etc/sudoers.d/{$name}.",
+                default => null,
+            };
+        }
+
+        return array_values(array_filter($lines));
     }
 
     private static function shareHook(Site $site): string

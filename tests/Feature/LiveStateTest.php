@@ -445,3 +445,9 @@ test('redis the panel does not tell of is known from the server itself, so a sta
         // The sync does not take back what the server told before, and takes it from the probe.
         ->and((string) file_get_contents(app_path('Services/InventorySync.php')))->toContain('|| (bool) $server->has_redis')->toContain("\$host['software']['redis'] ?? false");
 });
+
+test('the mark of the font cache is no font that is missing', function () {
+    $script = (string) file_get_contents(app_path('Services/HostExtras.php'));
+
+    expect(substr_count($script, '-type f ! -name .uuid | wc -l'))->toBe(2);
+});

@@ -205,7 +205,8 @@ class HostExtras
             mkdir -p /usr/local/share/fonts && rsync -a \$M/fonts/ /usr/local/share/fonts/ && chown -R root:root /usr/local/share/fonts && chmod -R a+rX,go-w /usr/local/share/fonts
             command -v fc-cache > /dev/null 2>&1 || apt-get install -y -q fontconfig > /dev/null 2>&1
             fc-cache -f > /dev/null 2>&1
-            echo "FONTS \$(find /usr/local/share/fonts -type f | wc -l) \$(find \$M/fonts -type f | wc -l)"
+            # .uuid is a mark of the font cache, which fc-cache takes away itself.
+            echo "FONTS \$(find /usr/local/share/fonts -type f ! -name .uuid | wc -l) \$(find \$M/fonts -type f ! -name .uuid | wc -l)"
         fi
 
         # AppArmor profiles somebody wrote, such as the one that lets a browser use its sandbox.

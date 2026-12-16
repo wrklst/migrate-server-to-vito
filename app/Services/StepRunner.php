@@ -1756,6 +1756,7 @@ class StepRunner
             volume: $volume,
             shared: $this->captureOf($step)?->metaValue('release')['shared'] ?? null,
             forgeRelease: $this->captureOf($step)?->metaValue('release')['forge_release'] ?? null,
+            sources: $this->captureOf($step)?->metaValue('release')['sources'] ?? [],
         );
 
         if ($standIn) {

@@ -154,7 +154,7 @@ class SiteBackup
      * @param  array{mount: string, files: int, tables: int}|null  $volume  Restore from a volume mounted on the server instead of from this machine.
      * @return array{files: int, tables: int}
      */
-    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null, ?array $shared = null, ?string $forgeRelease = null): array
+    public function restore(Site $site, Server $origin, Server $target, string $path, string $user, string $database, string $databaseUser, string $password, bool $keepGitConfig = false, ?array $volume = null, ?array $shared = null, ?string $forgeRelease = null, array $sources = []): array
     {
         set_time_limit(0);
 
@@ -204,7 +204,7 @@ class SiteBackup
         if ($shared !== null && $forgeRelease !== null) {
             $base = $path.'/'.ReleaseDeployment::DIRECTORY;
             $target = "{$base}/forge";
-            $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease, TransferScript::sitePath(Panel::Forge, $site));
+            $adopt = ReleaseDeployment::adoptForgeCommands($shared, $path, $forgeRelease, TransferScript::sitePath(Panel::Forge, $site), $sources);
             $php = '/usr/bin/php'.VitoServices::phpVersion();
             $volumeHome = $volume !== null ? "{$volume['mount']}/home" : '';
             $oldBrowsers = '/home/'.TransferScript::loginUser(Panel::Forge).'/.cache/puppeteer';

@@ -15,6 +15,7 @@ use App\Models\Site;
 use App\Services\ConfigBackup;
 use App\Services\LocalState;
 use App\Services\PlanBuilder;
+use App\Services\ReleaseDeployment;
 use App\Services\ServerProbe;
 use App\Services\VitoSiteSetup;
 use App\Services\VolumeTransfer;
@@ -450,4 +451,34 @@ test('the mark of the font cache is no font that is missing', function () {
     $script = (string) file_get_contents(app_path('Services/HostExtras.php'));
 
     expect(substr_count($script, '-type f ! -name .uuid | wc -l'))->toBe(2);
+});
+
+test('what lies beside the releases of a forge site comes to its place or is kept, never dropped', function () {
+    $path = sys_get_temp_dir().'/vm-adopt-'.uniqid();
+    $staged = "{$path}/.deploy/forge";
+    File::ensureDirectoryExists("{$staged}/releases/101/public");
+    File::ensureDirectoryExists("{$staged}/videos");
+    File::ensureDirectoryExists("{$staged}/storage");
+    File::put("{$staged}/releases/101/artisan", 'x');
+    File::put("{$staged}/videos/a.mp4", 'film');
+    File::put("{$staged}/.env", 'A=1');
+    File::put("{$staged}/.env.before", 'A=0');
+
+    exec('bash -c '.escapeshellarg("set -euo pipefail\n".ReleaseDeployment::adoptForgeCommands(['.env', 'public/videos/', 'storage/'], $path, '101', null, ['public/videos' => 'videos'])).' 2>&1', $output, $code);
+
+    expect($code)->toBe(0)
+        // The link in the release has another name than the directory beside the releases.
+        ->and(File::get("{$path}/.deploy/current/public/videos/a.mp4"))->toBe('film')
+        ->and(is_link("{$path}/.deploy/releases/initial/public/videos"))->toBeTrue()
+        ->and(File::get("{$path}/.deploy/shared/.env"))->toBe('A=1')
+        ->and(File::get("{$path}/.deploy/from-old-server/.env.before"))->toBe('A=0')
+        ->and(is_dir($staged))->toBeFalse();
+    File::deleteDirectory($path);
+});
+
+test('recording a forge site tells where a shared link leads when it has another name', function () {
+    Process::fake(fn () => Process::result("release=101\ncommit=".str_repeat('a', 40)."\n---LINKS---\n.env file .env\npublic/videos dir videos\nstorage dir storage\n---LOCK---\n{}\n"));
+
+    expect(app(ReleaseDeployment::class)->inspectForge($this->forge, $this->app_))
+        ->toMatchArray(['shared' => ['.env', 'public/videos/', 'storage/'], 'sources' => ['public/videos' => 'videos'], 'forge_release' => '101']);
 });

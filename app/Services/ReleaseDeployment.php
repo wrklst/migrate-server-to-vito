@@ -105,7 +105,7 @@ class ReleaseDeployment
             # Where the link itself points, not where that ends up: `artisan storage:link` links public/storage to
             # the storage of its own release, which every release makes for itself.
             target=\$(readlink "\$link")
-            case "\$target" in {$path}/releases/*) ;; {$path}/*) echo "\${link#./} \$([ -d "\$target" ] && echo dir || echo file)" ;; esac
+            case "\$target" in {$path}/releases/*) ;; {$path}/*) echo "\${link#./} \$([ -d "\$target" ] && echo dir || echo file) \${target#{$path}/}" ;; esac
         done
         echo '---LOCK---'
         cat composer.lock 2>/dev/null || true
@@ -123,13 +123,16 @@ class ReleaseDeployment
 
         preg_match('/^commit=([a-f0-9]{40})$/m', $output, $commit);
 
-        $shared = collect(preg_split('/\R/', trim($parts[1])) ?: [])
+        $links = collect(preg_split('/\R/', trim($parts[1])) ?: [])
             ->map(fn (string $line) => explode(' ', trim($line)))
-            ->filter(fn (array $link) => count($link) === 2 && preg_match('#^[\w.@+/-]+$#', $link[0]) === 1 && ! str_contains($link[0], '..'))
+            ->filter(fn (array $link) => in_array(count($link), [2, 3], true) && collect([$link[0], $link[2] ?? $link[0]])->every(fn (string $name) => preg_match('#^[\w.@+/-]+$#', $name) === 1 && ! str_contains($name, '..')));
+        // A link can lie elsewhere in the release than what it names beside the releases: public/videos -> videos.
+        $sources = $links->filter(fn (array $link) => rtrim($link[2] ?? $link[0], '/') !== $link[0])->mapWithKeys(fn (array $link) => [$link[0] => rtrim($link[2], '/')])->all();
+        $shared = $links
             ->map(fn (array $link) => $link[0].($link[1] === 'dir' ? '/' : ''))
             ->sort()->values()->all();
 
-        return ['commit' => $commit[1] ?? '', 'shared' => $shared, 'refused' => self::refusedBy($parts[2], VitoServices::phpVersion()), 'forge_release' => $release[1]];
+        return ['commit' => $commit[1] ?? '', 'shared' => $shared, 'refused' => self::refusedBy($parts[2], VitoServices::phpVersion()), 'forge_release' => $release[1], 'sources' => $sources];
     }
 
     /**
@@ -139,7 +142,7 @@ class ReleaseDeployment
      *
      * @param  list<string>  $shared
      */
-    public static function adoptForgeCommands(array $shared, string $path, string $forgeRelease, ?string $oldPath = null): string
+    public static function adoptForgeCommands(array $shared, string $path, string $forgeRelease, ?string $oldPath = null, array $sources = []): string
     {
         $base = rtrim($path, '/').'/'.self::DIRECTORY;
         $staged = "{$base}/forge";
@@ -148,7 +151,8 @@ class ReleaseDeployment
 
         foreach ($shared as $item) {
             $name = rtrim($item, '/');
-            $lines[] = "if [ -e \"{$staged}/{$name}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$name}\")\" && rm -rf \"{$base}/shared/{$name}\" && mv \"{$staged}/{$name}\" \"{$base}/shared/{$name}\"; fi";
+            $from = $sources[$name] ?? $name;
+            $lines[] = "if [ -e \"{$staged}/{$from}\" ]; then mkdir -p \"\$(dirname \"{$base}/shared/{$name}\")\" && rm -rf \"{$base}/shared/{$name}\" && mv \"{$staged}/{$from}\" \"{$base}/shared/{$name}\"; fi";
         }
 
         // An .env that names a file of the installation by its full path, such as an SQLite database in the storage
@@ -158,7 +162,11 @@ class ReleaseDeployment
             $lines[] = "if [ -f {$base}/shared/.env ]; then sed -i -E -e 's#{$old}/(current|releases/[0-9A-Za-z_.-]+)\\b#{$base}/current#g' -e 's#{$old}/#{$base}/shared/#g' {$base}/shared/.env; fi";
         }
 
-        return implode("\n", [...$lines, self::linkCommands($shared, $release, $base), "rm -rf {$staged}", "ln -sfn {$release} {$base}/current"]);
+        return implode("\n", [...$lines, self::linkCommands($shared, $release, $base),
+            // What else somebody put beside the releases is kept, out of the way of the site.
+            "rm -rf {$staged}/releases {$staged}/current",
+            "if [ -n \"\$(ls -A {$staged})\" ]; then rm -rf {$base}/from-old-server && mv {$staged} {$base}/from-old-server && chmod 700 {$base}/from-old-server; else rm -rf {$staged}; fi",
+            "ln -sfn {$release} {$base}/current"]);
     }
 
     /**

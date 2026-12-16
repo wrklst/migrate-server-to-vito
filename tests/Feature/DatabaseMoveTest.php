@@ -194,3 +194,34 @@ test('only settings of the database are taken for its address, and an address in
 
     expect(fn () => (new DatabaseClients)->find($this->old, Panel::Forge, ['127.0.0.1']))->toThrow(RuntimeException::class, 'inside a connection string');
 });
+
+test('the target runs with the settings of the source before it takes over, and is only restarted while it follows', function () {
+    $answer = 'SETTINGS written';
+    Process::fake(function ($process) use (&$answer) {
+        return Process::result(str_contains((string) $process->input, "concat('SET '")
+            ? "ACCOUNT ok\nSET max_connections=500\nSET innodb_buffer_pool_size=42949672960\nSET sql_mode=STRICT_TRANS_TABLES,NO_ZERO_DATE\nSET skip_name_resolve=ON\nSET datadir=/elsewhere\n"
+            : $answer."\n");
+    });
+    $carry = fn () => (new DatabaseMove)->carrySettings($this->old, Panel::Forge, $this->new, ['/home/forge/app.example/.env']);
+
+    expect($carry())->toBeTrue();
+    Process::assertRan(fn ($process) => str_contains($process->command, 'vito@203.0.113.9') && str_contains((string) $process->input, "\nmax_connections = 500\n")
+        && str_contains((string) $process->input, 'sql_mode = "STRICT_TRANS_TABLES,NO_ZERO_DATE"') && str_contains((string) $process->input, 'POOL=42949672960')
+        // Where files lie is not taken over, a restart asks for a replica first, and read-only is said again after it.
+        && ! str_contains((string) $process->input, 'datadir') && str_contains((string) $process->input, "grep -q 'Source_Host:'")
+        && strrpos((string) $process->input, 'super_read_only = ON') > strpos((string) $process->input, 'systemctl restart mysql'));
+
+    $answer = 'SETTINGS present';
+    expect($carry())->toBeFalse();
+    $answer = 'SETTINGS refused';
+    expect($carry)->toThrow(RuntimeException::class, 'runs with its own again');
+    $answer = 'SETTINGS busy';
+    expect($carry)->toThrow(RuntimeException::class, 'is not restarted');
+
+    // Without an answer of the source nothing is written.
+    Process::fake(fn () => Process::result("ACCOUNT ok\n"));
+    expect($carry)->toThrow(RuntimeException::class, 'could not be read');
+
+    $runner = (string) file_get_contents(app_path('Services/StepRunner.php'));
+    expect(strpos($runner, 'carrySettings('))->toBeLessThan(strpos($runner, '$move->takeOver('));
+});

@@ -188,6 +188,71 @@ class DatabaseMove
         ];
     }
 
+    /** What somebody set on a MySQL for the load it carries, and what its queries rely on. */
+    private const array SETTINGS = [
+        'max_connections', 'innodb_buffer_pool_size', 'innodb_buffer_pool_instances', 'innodb_redo_log_capacity', 'innodb_io_capacity', 'innodb_io_capacity_max',
+        'innodb_read_io_threads', 'innodb_write_io_threads', 'innodb_page_cleaners', 'innodb_purge_threads', 'innodb_log_buffer_size', 'innodb_flush_neighbors',
+        'innodb_flush_log_at_trx_commit', 'sync_binlog', 'binlog_expire_logs_seconds', 'table_open_cache', 'table_definition_cache', 'thread_cache_size',
+        'tmp_table_size', 'max_heap_table_size', 'sort_buffer_size', 'join_buffer_size', 'read_rnd_buffer_size', 'max_allowed_packet',
+        'group_concat_max_len', 'wait_timeout', 'interactive_timeout', 'skip_name_resolve', 'sql_mode', 'transaction_isolation',
+    ];
+
+    /**
+     * Give the target the settings the source runs with. A copy brings the data and the accounts, not the
+     * configuration: a fresh MySQL holds 128 MB in memory and lets 151 connections in. MySQL is restarted for it,
+     * so this is only done while the target follows and no application uses it.
+     *
+     * @param  list<string>  $envFiles
+     * @return bool Whether something was changed.
+     */
+    public function carrySettings(Server $source, Panel $panel, Server $target, array $envFiles = []): bool
+    {
+        $names = implode(',', array_map(fn (string $name) => "'{$name}'", self::SETTINGS));
+        $output = $this->onSource($source, $panel, $envFiles, "q \"select concat('SET ', variable_name, '=', variable_value) from performance_schema.global_variables where variable_name in ({$names})\"");
+        preg_match_all('/^SET ([a-z_]+)=([\w,.-]*)$/m', $output, $found, PREG_SET_ORDER);
+        $settings = collect($found)->mapWithKeys(fn (array $setting) => [$setting[1] => $setting[2]])->only(self::SETTINGS)->sortKeys();
+
+        if (! $settings->has(['max_connections', 'innodb_buffer_pool_size'])) {
+            throw new RuntimeException("The settings of MySQL on {$source->name} could not be read. Nothing was changed.");
+        }
+
+        $memory = (int) $settings->pull('innodb_buffer_pool_size');
+        $lines = $settings->map(fn (string $value, string $name) => "{$name} = ".(str_contains($value, ',') || $value === '' ? "\"{$value}\"" : $value))->implode("\n");
+
+        $state = trim($this->root($target, <<<BASH
+        set -e
+        FILE=/etc/mysql/mysql.conf.d/zz-vito-migrator-settings.cnf
+        NEW=\$(mktemp)
+        # Never more memory than this machine can spare.
+        MOST=\$(( \$(awk '/^MemTotal/{print \$2}' /proc/meminfo) * 1024 / 100 * 70 )); POOL={$memory}; [ "\$POOL" -le "\$MOST" ] || POOL=\$MOST
+        cat > "\$NEW" <<'SETTINGS'
+        # Written by the Vito migrator: how MySQL was set on the server the databases came from.
+        [mysqld]
+        {$lines}
+        SETTINGS
+        echo "innodb_buffer_pool_size = \$POOL" >> "\$NEW"
+        if cmp -s "\$NEW" "\$FILE"; then rm -f "\$NEW"; echo SETTINGS present; exit 0; fi
+        mysql -e "SHOW REPLICA STATUS\\G" | grep -q 'Source_Host:' || { rm -f "\$NEW"; echo SETTINGS busy; exit 0; }
+        install -m 644 "\$NEW" "\$FILE"; rm -f "\$NEW"
+        mkdir -p /etc/systemd/system/mysql.service.d
+        printf '[Service]\\nLimitNOFILE=200000\\n' > /etc/systemd/system/mysql.service.d/vito-migrator.conf
+        systemctl daemon-reload
+        if ! systemctl restart mysql || ! mysql -N -e 'select 1' > /dev/null; then
+            rm -f "\$FILE"; systemctl restart mysql; mysql -e 'SET GLOBAL super_read_only = ON'; echo SETTINGS refused; exit 0
+        fi
+        # That it takes no writes of its own does not outlive a restart.
+        mysql -e 'SET GLOBAL super_read_only = ON'
+        echo SETTINGS written
+        BASH));
+
+        return match (true) {
+            str_ends_with($state, 'SETTINGS present') => false,
+            str_ends_with($state, 'SETTINGS written') => true,
+            str_ends_with($state, 'SETTINGS busy') => throw new RuntimeException("{$target->name} does not follow {$source->name}, so its MySQL is not restarted for other settings."),
+            default => throw new RuntimeException("MySQL on {$target->name} does not start with the settings of {$source->name}. It runs with its own again; nothing was switched."),
+        };
+    }
+
     /**
      * How far the target is behind. Throws while it has not caught up or does not follow.
      */

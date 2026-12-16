@@ -789,6 +789,13 @@ class StepRunner
             throw new StepNotReady("{$target->name} is {$behind} seconds behind {$source->name}. Nothing was changed. Run this step again in a moment.");
         }
 
+        // The target carries the load of the source from here on, so it is set as the source is before it does.
+        $tuned = $move->carrySettings($source, $step->source_panel, $target, $this->envFiles($source, $step->source_panel));
+
+        if ($tuned) {
+            retry(30, fn () => $move->lag($target) === 0 ?: throw new StepNotReady("{$target->name} was restarted with the settings of {$source->name} and is still catching up. Run this step again in a moment."), 2000);
+        }
+
         // Everybody who talks to the database is found and prepared before anything is frozen.
         $servers = $this->databaseClients($step, $sourceAddress);
         $found = [];
@@ -820,7 +827,7 @@ class StepRunner
 
         $started = microtime(true);
         $frozen = $move->takeOver($source, $step->source_panel, $target, $this->envFiles($source, $step->source_panel));
-        $lines = ["{$target->name} took over the databases; {$source->name} was frozen {$frozen} seconds before that and takes no writes any more."];
+        $lines = ["{$target->name} took over the databases; {$source->name} was frozen {$frozen} seconds before that and takes no writes any more.", "MySQL on {$target->name} runs with the settings it had on {$source->name}."];
         $problems = [];
 
         foreach ($servers as $id => $client) {

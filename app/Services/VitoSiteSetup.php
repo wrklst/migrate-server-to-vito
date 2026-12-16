@@ -390,6 +390,7 @@ class VitoSiteSetup
         {$cacheConf}
         NGX
         {$purge}
+        {$this->logRotation($user)}
 
         cat > /root/{$user}.crontab <<'CRON'
         {$crontab}
@@ -466,8 +467,27 @@ class VitoSiteSetup
     }
 
     /**
+     * Logs hold addresses of visitors, so none stays for longer than two weeks: the logs PHP writes into the home of
+     * the site are rotated too, and the ones of Nginx also when nothing was written, as otherwise the old ones of a
+     * quiet site would never go.
+     */
+    private function logRotation(string $user): string
+    {
+        return <<<BASH
+        printf '/home/{$user}/.logs/*.log {\n\tsu {$user} {$user}\n\tdaily\n\trotate 14\n\tifempty\n\tmissingok\n\tcompress\n\tcreate 0640 {$user} {$user}\n}\n' > /etc/logrotate.d/site-{$user}
+        [ -f /etc/logrotate.d/nginx ] && sed -i 's/^\([[:space:]]*\)notifempty/\\1ifempty/' /etc/logrotate.d/nginx
+        # Those two were written by a package; an upgrade keeps them as they are here and asks nobody.
+        printf 'Dpkg::Options { "--force-confdef"; "--force-confold"; };\n' > /etc/apt/apt.conf.d/90-keep-configuration
+        BASH;
+    }
+
+    /**
      * PHP runs as the site user and cannot delete cache files, which belong to Nginx. The SpinupWP plugin's purge
      * requests are queued by a small must-use plugin and carried out by a service that watches the queue.
+     *
+     * The service is started as long as there is a queue, not when the queue changes: a change while it runs would be
+     * missed. Saving several things at once starts it often, so systemd must not give up after five starts; the
+     * pause in the script keeps it from running in circles.
      */
     private function purgeScript(string $user): string
     {
@@ -475,8 +495,9 @@ class VitoSiteSetup
         cat > /usr/local/bin/{$user}-cache-purge <<'SH'
         #!/bin/bash
         Q=/home/{$user}/cache-purge/queue; C=/home/{$user}/cache
-        [ -s "\$Q" ] || exit 0
-        mv "\$Q" "\$Q.work"
+        sleep 0.5
+        [ -e "\$Q" ] || exit 0
+        mv "\$Q" "\$Q.work" || { sleep 30; exit 1; }
         if grep -qx "ALL" "\$Q.work"; then
             find "\$C" -mindepth 1 -type f -delete
         else
@@ -491,8 +512,8 @@ class VitoSiteSetup
         rm -f "\$Q.work"
         SH
         chmod 755 /usr/local/bin/{$user}-cache-purge
-        printf '[Unit]\\nDescription=Purge the Nginx page cache of {$user} on request\\n[Service]\\nType=oneshot\\nExecStart=/usr/local/bin/{$user}-cache-purge\\n' > /etc/systemd/system/{$user}-cache-purge.service
-        printf '[Unit]\\nDescription=Watch the page cache purge queue of {$user}\\n[Path]\\nPathChanged=/home/{$user}/cache-purge/queue\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/{$user}-cache-purge.path
+        printf '[Unit]\\nDescription=Purge the Nginx page cache of {$user} on request\\nStartLimitIntervalSec=0\\n[Service]\\nType=oneshot\\nExecStart=/usr/local/bin/{$user}-cache-purge\\n' > /etc/systemd/system/{$user}-cache-purge.service
+        printf '[Unit]\\nDescription=Watch the page cache purge queue of {$user}\\nStartLimitIntervalSec=0\\n[Path]\\nPathExists=/home/{$user}/cache-purge/queue\\n[Install]\\nWantedBy=multi-user.target\\n' > /etc/systemd/system/{$user}-cache-purge.path
         systemctl daemon-reload && systemctl enable --now {$user}-cache-purge.path >/dev/null 2>&1
         cat > /home/{$user}/vito-mu/vito-page-cache-purge.php <<'PHP'
         <?php
@@ -808,7 +829,6 @@ class VitoSiteSetup
 
             add_header X-Frame-Options "SAMEORIGIN" always;
             add_header X-Content-Type-Options "nosniff" always;
-            add_header X-XSS-Protection "1; mode=block" always;
             add_header Referrer-Policy "strict-origin-when-cross-origin" always;
             add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
             add_header Fastcgi-Cache \$upstream_cache_status always;

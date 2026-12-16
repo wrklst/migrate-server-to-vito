@@ -482,3 +482,22 @@ test('recording a forge site tells where a shared link leads when it has another
     expect(app(ReleaseDeployment::class)->inspectForge($this->forge, $this->app_))
         ->toMatchArray(['shared' => ['.env', 'public/videos/', 'storage/'], 'sources' => ['public/videos' => 'videos'], 'forge_release' => '101']);
 });
+
+test('an application that signs with the certificate of its domain gets a copy its user can read', function () {
+    Process::fake(fn () => Process::result("shared\n"));
+    $share = fn () => (fn () => $this->shareCertificate(test()->app_, test()->standIn, 'appexample', '/home/appexample/app.example/.deploy/current/public'))->call(app(VitoSiteSetup::class));
+
+    expect($share())->toContain('~appexample/certificate');
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, '/etc/letsencrypt/renewal-hooks/deploy/share-certificate-app.example.sh')
+        // The program starts at the first column, and the key is for the user of the site alone.
+        && str_contains((string) $process->input, "\n#!/bin/bash\n") && str_contains((string) $process->input, 'install -m 600 -o appexample -g appexample "$KEY"')
+        && str_contains((string) $process->input, '/privkey.pem#g'));
+
+    Process::fake(fn () => Process::result("none\n"));
+    expect($share())->toBeNull();
+    Process::fake(fn () => Process::result("failed\n"));
+    expect($share())->toStartWith('! ');
+
+    // A certificate issued through DNS later reaches the copy as well.
+    expect((string) file_get_contents(app_path('Services/VitoSiteSetup.php')))->toContain("'[ -x '.self::shareHook(\$site).' ] && '.self::shareHook(\$site)");
+});

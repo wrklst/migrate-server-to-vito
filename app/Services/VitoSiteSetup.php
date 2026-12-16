@@ -130,6 +130,7 @@ class VitoSiteSetup
             }
 
             $this->root($target, "cat > /etc/nginx/sites-available/{$site->domain} <<'VHOST'\n".$this->proxyVhost($site, $root, $custom, $certificates)."\nVHOST\nnginx -t && systemctl reload nginx");
+            $lines[] = $this->shareCertificate($site, $target, $user, $root);
             $lines[] = 'Nginx vhost written: HTTPS, redirect from HTTP, and the rules the old vhost held, with PHP at the pool of the site.'
                 .($custom['omitted'] ? ' Left out as no longer needed: '.implode(', ', $custom['omitted']).'.' : '')
                 .($this->wildcard($site) ? " It answers for every name below {$site->domain}, as before." : '')
@@ -563,6 +564,8 @@ class VitoSiteSetup
         if (! str_starts_with($state, 'ok ')) {
             throw new RuntimeException("The new certificate of {$site->domain} was issued, but the web server does not load with it. The vhost is as it was.");
         }
+
+        $this->root($target, '[ -x '.self::shareHook($site).' ] && '.self::shareHook($site).'; true');
 
         return [...$lines, 'A certificate for '.implode(', ', $names).' was issued through DNS and the web server answers with it. Valid until '.Carbon::parse(substr($state, 3))->toFormattedDateString().'; it does not renew by itself.'];
     }
@@ -1016,6 +1019,51 @@ class VitoSiteSetup
     protected function addressesOf(string $host): array
     {
         return rescue(fn () => gethostbynamel($host.'.') ?: [], [], report: false);
+    }
+
+    /**
+     * An application that uses the certificate of its domain itself, to sign something, names it in its .env by the
+     * place where Forge keeps certificates. On Vito only root reads them, so the site user gets a copy in its home
+     * directory, the .env names that, and the copy follows whenever the certificate changes.
+     */
+    private function shareCertificate(Site $site, Server $target, string $user, string $root): ?string
+    {
+        $hook = self::shareHook($site);
+        $php = VitoServices::phpVersion();
+        $state = trim($this->root($target, <<<BASH
+        APP=\$(readlink -f {$root}/..); [ -f "\$APP/.env" ] || APP=\$(readlink -f {$root})
+        ENV=\$(readlink -f "\$APP/.env" 2> /dev/null); [ -f "\$ENV" ] || { echo none; exit 0; }
+        H=\$(eval echo ~{$user}); DIR=\$H/certificate
+        grep -qE "^[A-Z0-9_]+=.*(/etc/nginx/ssl/|\$DIR/)" "\$ENV" || { echo none; exit 0; }
+        mkdir -p \$(dirname {$hook})
+        cat > {$hook} <<'HOOK'
+        #!/bin/bash
+        # Written by the Vito migrator: {$site->domain} uses its certificate itself. Its user gets the one the web server answers with.
+        V=/etc/nginx/sites-available/{$site->domain}; DIR=\$(eval echo ~{$user})/certificate
+        CRT=\$(grep -m1 -oE 'ssl_certificate[[:space:]]+[^;]+' "\$V" | awk '{print \$2}'); KEY=\$(grep -m1 -oE 'ssl_certificate_key[[:space:]]+[^;]+' "\$V" | awk '{print \$2}')
+        [ -f "\$CRT" ] && [ -f "\$KEY" ] || exit 1
+        install -d -m 700 -o {$user} -g {$user} "\$DIR"
+        install -m 600 -o {$user} -g {$user} "\$CRT" "\$DIR/fullchain.pem" && install -m 600 -o {$user} -g {$user} "\$KEY" "\$DIR/privkey.pem"
+        HOOK
+        chmod 755 {$hook} && {$hook} || { echo failed; exit 0; }
+        if grep -q '/etc/nginx/ssl/' "\$ENV"; then
+            sed -i -E "s#/etc/nginx/ssl/[^\"' ]*\.(crt|pem)#\$DIR/fullchain.pem#g; s#/etc/nginx/ssl/[^\"' ]*\.key#\$DIR/privkey.pem#g" "\$ENV"
+            [ -f "\$APP/bootstrap/cache/config.php" ] && sudo -u {$user} bash -c "cd \$APP && php{$php} artisan config:cache && (php{$php} artisan horizon:terminate; php{$php} artisan queue:restart)" > /dev/null 2>&1
+            systemctl reload php{$php}-fpm
+        fi
+        echo shared
+        BASH));
+
+        return match (true) {
+            str_ends_with($state, 'shared') => "The application uses the certificate of its domain itself. Its user has a copy in ~{$user}/certificate, named in the .env; it follows when the certificate changes.",
+            str_ends_with($state, 'failed') => '! The application names the certificate of its domain in its .env, and its user could not be given a copy. What it signs with it fails.',
+            default => null,
+        };
+    }
+
+    private static function shareHook(Site $site): string
+    {
+        return "/etc/letsencrypt/renewal-hooks/deploy/share-certificate-{$site->domain}.sh";
     }
 
     /**

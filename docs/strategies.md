@@ -144,11 +144,10 @@ owns whatever no other application of the server marked as its own.
   had. Let's Encrypt issues such certificates through DNS only, so the web server cannot renew it;
   `php artisan migrator:certificate <domain>` issues a new one through the connected DNS provider. A CNAME at
   `_acme-challenge` that hands the challenge to Forge stops that until `--drop-delegation` deletes it.
-  With DNS at bunny.net the server can renew it by itself: `--auto` puts a program there and prints a command that
-  asks for a key on the server. Create a scoped API key for it (bunny.net, Account > Scoped API keys) with
-  `DnsZone.Update` on that one zone and the IPv4 address of the server as the only allowed address. Such a key always
-  expires; bunny.net mails before that, and the same command takes the new one. Issuing the certificate by hand
-  afterwards (without `--auto`) undoes the setup: run the printed command again then.
+  With DNS at bunny.net the server can renew it by itself from then on: `--auto` hands the name of the challenge, and
+  nothing else, to the server with one NS record. certbot answers there with a DNS server of its own, which runs, with
+  port 53 open in ufw, only during a renewal. No key of the DNS provider is on the server and nothing expires. A cloud
+  firewall in front of the server has to let port 53 through.
 - **A vhost that answers from the directory of another site** of the server (a second domain in front of the same
   application): its paths name where that site is now, and its PHP goes to the pool of that site. That site has to
   be set up on the target first.

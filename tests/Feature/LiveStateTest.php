@@ -14,7 +14,7 @@ use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
-use App\Services\DnsRenewal;
+use App\Services\Dns;
 use App\Services\LocalState;
 use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
@@ -252,7 +252,7 @@ test('a challenge that is handed to somebody else stops a certificate through dn
     Process::fake();
 
     $this->artisan('migrator:certificate', ['domain' => 'app.example'])->expectsOutputToContain('_acme-challenge.app.example is a CNAME to verify.ssl.on-forge.com')->expectsOutputToContain('--drop-delegation');
-    Process::assertNothingRan();
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, 'certbot'));
     Http::assertNotSent(fn ($request) => $request->method() === 'DELETE');
 });
 
@@ -547,22 +547,35 @@ test('an application that runs commands of another one does so as the user of th
     expect($bridge()[0])->toStartWith('! ');
 });
 
-test('a server renews through dns with a limited key that is typed in there and that this machine never sees', function () {
+test('a server renews a certificate through dns by itself: the name of the challenge is handed to it, and taken back when the rehearsal fails', function (bool $works) {
     $this->app_->update(['current_server_id' => $this->standIn->id]);
+    Connection::query()->updateOrCreate(['provider' => 'bunny'], ['credentials' => ['accounts' => [['id' => 'b1', 'name' => 'Main', 'token' => 'bunny-secret']]]]);
     DnsRecord::query()->create(['provider' => 'bunny', 'account' => 'b1', 'zone_id' => '77', 'zone_domain' => 'app.example', 'record_id' => '1', 'type' => 'A', 'name' => '', 'fqdn' => 'app.example', 'value' => '203.0.113.9']);
-    Process::fake();
+    Dns::$nameserverLookup = fn () => ['kiki.bunny.net'];
+    $records = [];
+    Http::fake(function ($request) use (&$records) {
+        if ($request->method() === 'PUT') {
+            $records[] = ['Id' => 5, ...$request->data()];
+        }
 
-    $this->artisan('migrator:certificate', ['domain' => 'app.example', '--auto' => true])->assertSuccessful()
-        ->expectsOutputToContain('ssh -t vito@203.0.113.9 sudo /usr/local/sbin/vito-dns-renewal-app.example key');
+        return $request->method() === 'DELETE' ? Http::response(status: 204) : Http::response(str_contains($request->url(), 'dnszone/77') ? ['Records' => $records] : ['Items' => [['Id' => 77, 'Domain' => 'app.example', 'Records' => []]], 'HasMoreItems' => false]);
+    });
+    Process::fake(fn ($process) => ! $works && str_contains((string) $process->input, 'certbot reconfigure') ? Process::result(errorOutput: 'Some challenges have failed.', exitCode: 1) : Process::result('no'));
 
-    $program = DnsRenewal::program('app.example', '77', 'example.org');
-    File::put($file = storage_path('framework/testing/renewal.sh'), $program);
-    exec('bash -n '.escapeshellarg($file).' 2>&1', $output, $code);
+    $command = $this->artisan('migrator:certificate', ['domain' => 'app.example', '--auto' => true]);
+    $works ? $command->assertSuccessful()->run() : $command->assertFailed()->run();
 
-    expect($code)->toBe(0)->and($program)->toStartWith("#!/bin/bash\n")->toContain('ZONE=77')->toContain('ZONE_DOMAIN=example.org')
-        // Only a limited key, and never in the arguments of a process.
-        ->toContain('bnyscpd_*) ;; *)')->toContain("-H @<(printf 'AccessKey: %s\\n' \"\$KEY\")")->not->toContain('-H "AccessKey')
-        ->toContain('certbot reconfigure --cert-name app.example');
-    // Without a connected key of the zone nothing is put there; the token of the account is in no script.
-    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, 'AccessKey: b'));
+    Http::assertSent(fn ($request) => $request->method() === 'PUT' && $request['Type'] === 12 && $request['Name'] === '_acme-challenge' && $request['Value'] === 'app.example');
+    $works ? Http::assertNotSent(fn ($request) => $request->method() === 'DELETE') : Http::assertSent(fn ($request) => $request->method() === 'DELETE' && str_ends_with($request->url(), 'dnszone/77/records/5'));
+    // The port is only open during a renewal, and no key of the DNS provider gets to the server.
+    Process::assertRan(fn ($process) => str_contains((string) $process->input, "--pre-hook 'ufw allow to 203.0.113.9 port 53") && str_contains((string) $process->input, "--post-hook 'ufw delete allow to 203.0.113.9 port 53"));
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, 'bunny-secret'));
+    Dns::$nameserverLookup = null;
+})->with([true, false]);
+
+test('a certificate the server renews by itself is not issued by hand', function () {
+    $this->app_->update(['current_server_id' => $this->standIn->id]);
+    Process::fake(['*' => Process::result("yes\n")]);
+
+    $this->artisan('migrator:certificate', ['domain' => 'app.example'])->assertFailed()->expectsOutputToContain('by itself');
 });

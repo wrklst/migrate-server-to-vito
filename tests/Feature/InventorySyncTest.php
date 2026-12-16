@@ -192,7 +192,7 @@ test('the setup of a spinupwp site is recorded with what is and is not carried o
 
     expect(SetupItem::query()->blocking()->count())->toBe(0);
 
-    $this->get(route('setup.index'))->assertOk()->assertSee('Nginx page cache')->assertSee('Taken on by hand')->assertSee('Scheduled backups')->assertSee('7 daily, 4 weekly, 12 monthly');
+    $this->get(route('setup.index'))->assertOk()->assertSee('Nginx page cache')->assertSee('Taken on by hand')->assertSee('Scheduled backups')->assertSee('7 daily, 4 weekly and 12 monthly');
 });
 
 test('a provider that fails does not stop the others', function () {

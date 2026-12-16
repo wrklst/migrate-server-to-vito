@@ -511,7 +511,7 @@ test('every site of a server is backed up through the plugin, files and database
     Process::fake(['*' => Process::result('installed')]);
     Http::fake([
         'vito.test/api/projects/3/storage-providers*' => Http::response(['data' => [['id' => 4, 'provider' => 's3', 'profile' => 'offsite']]]),
-        'vito.test/api/projects/3/servers/40/site-backups/sites/*' => Http::response(['plan' => ['keeps' => '7 daily, 4 weekly, 12 monthly, one of every year'], 'run' => ['status' => 'pending']]),
+        'vito.test/api/projects/3/servers/40/site-backups/sites/*' => Http::response(['plan' => ['keeps' => '7 daily, 4 weekly, 12 monthly'], 'run' => ['status' => 'pending']]),
         // blog.example is backed up already.
         'vito.test/api/projects/3/servers/40/site-backups' => Http::response(['data' => [['site' => 9, 'domain' => 'shop.example', 'plan' => null], ['site' => 10, 'domain' => 'blog.example', 'plan' => ['enabled' => true]]]]),
         'vito.test/api/projects/3/servers/40/sites*' => Http::response(['data' => [['id' => 9, 'domain' => 'shop.example'], ['id' => 10, 'domain' => 'blog.example']]]),
@@ -522,7 +522,7 @@ test('every site of a server is backed up through the plugin, files and database
     expect($step->refresh())->status->toBe(StepStatus::Done)
         ->output->toContain('shop.example: is backed up every night from now on, the first backup is in line. Files and the database shop_db in one archive.')
         ->toContain('blog.example: was backed up already. Files and the database the plugin finds in one archive.')
-        ->toContain('Keeps 7 daily, 4 weekly, 12 monthly, one of every year.')->toContain('Storage provider: #4 offsite');
+        ->toContain('Keeps 7 daily, 4 weekly, 12 monthly.')->toContain('Storage provider: #4 offsite');
 
     // The upload tool is on the server before the first backup starts.
     expect($step->output)->toContain('The AWS CLI was installed on the server');

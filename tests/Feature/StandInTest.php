@@ -264,3 +264,18 @@ test('the aws cli is only installed from an archive amazon signed', function () 
     // Unpacking and the installer of root come only after the check, inside its "then".
     Process::assertRan(fn ($process) => preg_match('/VALIDSIG [0-9A-F]{40} "; then\s+unzip -q aws\.zip\s+sudo \.\/aws\/install/', (string) $process->input) === 1);
 });
+
+test('a site without a file of its own is copied too, one whose files did not arrive is not', function () {
+    standInPlan();
+    $this->standIn->update(['panel' => Panel::Vito, 'vito_id' => 40, 'vito_status' => 'ready']);
+    $capture = MigrationStep::query()->where('type', StepType::CaptureSetup)->where('site_id', $this->img->id)->first();
+    $capture->fill(['status' => StepStatus::Done, 'meta' => ['measured' => ['files' => 12]]])->save();
+    Process::fake(fn ($process) => Process::result(is_string($process->command) && str_contains($process->command, 'ssh -A') ? "SITE img.example files=0 release=\nCERTIFICATE img.example\nCOPIED\n" : 'archive'));
+
+    $this->post(route('steps.run', $step = standInStep(StepType::CopyLive, 'stand in')));
+    expect($step->refresh())->status->toBe(StepStatus::Failed)->output->toContain('No file of img.example arrived');
+
+    $capture->fill(['meta' => ['measured' => ['files' => 0]]])->save();
+    $this->post(route('steps.run', $step));
+    expect($step->refresh())->status->toBe(StepStatus::Done);
+});

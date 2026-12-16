@@ -99,7 +99,7 @@ class VitoSiteSetup
             $old = TransferScript::sitePath($source->panel === Panel::Vito ? Panel::Forge : $source->panel, $site);
             $base = (string) preg_replace('#/'.preg_quote(ReleaseDeployment::DIRECTORY, '#').'/current$#', '', $path);
             $released = $base !== $path;
-            $paths = $released ? ["{$old}/current" => $path, "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$path}/"];
+            $paths = $released ? ["{$old}/current" => $path, "{$old}/releases" => $base.'/'.ReleaseDeployment::DIRECTORY.'/releases', "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$path}/"];
             // What the vhost names in the directories of other sites of the server is named where those are now.
             $paths = [...$paths, ...array_merge(...array_column($neighbours, 'paths'))];
             $custom = ConfigBackup::custom($source, $site, "/run/php/php{$php}-fpm-{$user}.sock", $paths, $probe['omit'] ?? [], array_column($neighbours, 'socket', 'directory'))

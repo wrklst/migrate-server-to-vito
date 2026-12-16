@@ -17,6 +17,7 @@ use App\Services\LocalState;
 use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
 use App\Services\ServerProbe;
+use App\Services\StepRunner;
 use App\Services\VitoSiteSetup;
 use App\Services\VolumeTransfer;
 use Illuminate\Support\Facades\File;
@@ -500,4 +501,18 @@ test('an application that signs with the certificate of its domain gets a copy i
 
     // A certificate issued through DNS later reaches the copy as well.
     expect((string) file_get_contents(app_path('Services/VitoSiteSetup.php')))->toContain("'[ -x '.self::shareHook(\$site).' ] && '.self::shareHook(\$site)");
+});
+
+test('a pool that may only read the releases of a site may read them where they are now', function () {
+    liveStatePlan();
+    SetupItem::query()->create(['site_id' => $this->app_->id, 'server_id' => $this->forge->id, 'key' => 'zero_downtime', 'support' => SetupSupport::Automatic]);
+    MigrationStep::query()->where('type', StepType::CaptureSetup)->where('site_id', $this->app_->id)->first()->fill(['meta' => ['release' => ['forge_release' => '101', 'shared' => ['.env']]]])->save();
+    MigrationStep::query()->where('type', StepType::CreateSite)->where('site_id', $this->app_->id)->where('target_server_id', $this->standIn->id)->first()->fill(['meta' => ['remote_id' => 90, 'user' => 'appexample', 'path' => '/home/appexample/app.example']])->save();
+    $configure = MigrationStep::query()->where('type', StepType::ConfigureSite)->where('site_id', $this->mail->id)->where('target_server_id', $this->standIn->id)->firstOrFail();
+
+    $neighbours = (fn () => $this->neighbours($configure))->call(app(StepRunner::class));
+    $paths = $neighbours[0]['paths'];
+
+    expect(str_replace(array_keys($paths), array_values($paths), 'open_basedir = /home/forge/app.example/releases/:/home/forge/app.example/current/x:/home/forge/app.example/storage'))
+        ->toBe('open_basedir = /home/appexample/app.example/.deploy/releases/:/home/appexample/app.example/.deploy/current/x:/home/appexample/app.example/.deploy/shared/storage');
 });

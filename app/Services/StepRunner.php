@@ -637,7 +637,8 @@ class StepRunner
         $files = $copied['sites'][$site->domain] ?? throw new RuntimeException("{$site->domain} did not arrive on {$target->name}.");
         $release = $capture->metaValue('release')['forge_release'] ?? '';
 
-        if ($files['files'] === 0) {
+        // A site can be nothing but a vhost that answers from the directory of another one.
+        if ($files['files'] === 0 && ($capture->metaValue('measured')['files'] ?? 1) > 0) {
             throw new RuntimeException("No file of {$site->domain} arrived on {$target->name}.");
         }
 
@@ -934,7 +935,7 @@ class StepRunner
 
                 return [
                     'directory' => $old,
-                    'paths' => $base !== $served ? ["{$old}/current" => $served, "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$served}/"],
+                    'paths' => $base !== $served ? ["{$old}/current" => $served, "{$old}/releases" => $base.'/'.ReleaseDeployment::DIRECTORY.'/releases', "{$old}/" => $base.'/'.ReleaseDeployment::DIRECTORY.'/shared/'] : ["{$old}/" => "{$served}/"],
                     'socket' => "/run/php/php{$php}-fpm-{$user}.sock",
                     'user' => $user,
                 ];

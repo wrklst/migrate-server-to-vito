@@ -804,7 +804,7 @@ class StepRunner
         if (! $step->metaValue('firewall')) {
             foreach ($servers as $client) {
                 if ($client['server']->id !== $target->id && ($address = rescue(fn () => HetznerClient::make()->privateAddress($client['server']), null, report: false)) !== null) {
-                    VitoClient::make()->allowPortFrom($target, 'MySQL from '.Str::limit($client['server']->name, 30, ''), 3306, $address);
+                    VitoClient::make()->allowPortFrom($target, "DB {$address}", 3306, $address);
                 }
             }
 

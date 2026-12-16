@@ -319,7 +319,7 @@ class VitoClient extends ApiClient
      */
     public function allowPortFrom(Server $server, string $name, int $port, string $address, string $protocol = 'tcp'): void
     {
-        $this->forServer($server)->post('firewall-rules', ['name' => $name, 'type' => 'allow', 'protocol' => $protocol, 'port' => (string) $port, 'source_any' => false, 'source' => $address, 'mask' => '32'])->throw();
+        $this->forServer($server)->post('firewall-rules', ['name' => substr($name, 0, 18), 'type' => 'allow', 'protocol' => $protocol, 'port' => (string) $port, 'source_any' => false, 'source' => $address, 'mask' => '32'])->throw();
     }
 
     public function disableVhostGeneration(Server $server, int $siteId): void

@@ -9,9 +9,11 @@ use App\Models\Connection;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\Site;
+use App\Services\Clients\VitoClient;
 use App\Services\DatabaseClients;
 use App\Services\DatabaseMove;
 use App\Services\PlanBuilder;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 
 beforeEach(function () {
@@ -243,4 +245,13 @@ test('the way to the new address is open and proven before a configuration is bu
     expect(strpos($step, 'allowPortFrom('))->toBeLessThan(strpos($step, '$apps->reaches('))
         ->and(strpos($step, '$apps->reaches('))->toBeLessThan(strpos($step, '$apps->prepare('))
         ->and(strpos($step, '$apps->prepare('))->toBeLessThan(strpos($step, '$move->takeOver('));
+});
+
+test('the name of a firewall rule fits what vito accepts', function () {
+    Http::fake(['vito.test/*' => Http::response([])]);
+    $this->new->update(['vito_id' => 12, 'vito_project_id' => 2]);
+
+    VitoClient::make()->allowPortFrom($this->new, 'DB 255.255.255.255 and more', 3306, '10.0.0.5');
+
+    Http::assertSent(fn ($request) => $request['name'] === 'DB 255.255.255.255' && $request['source'] === '10.0.0.5' && $request['source_any'] === false);
 });

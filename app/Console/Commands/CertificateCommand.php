@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Enums\Panel;
 use App\Models\Site;
+use App\Services\DnsRenewal;
 use App\Services\VitoSiteSetup;
 use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
@@ -12,6 +13,7 @@ use InvalidArgumentException;
 #[Signature('migrator:certificate
     {domain : A site on a Vito server whose vhost was written by the migrator}
     {--drop-delegation : Delete a CNAME that hands the DNS challenge to somebody else, such as the one Forge sets for its own renewals}
+    {--auto : Put a program on the server with which it renews the certificate itself, through a limited key of bunny.net that is typed in on the server}
     {--staging : Ask the test environment of Let\'s Encrypt; browsers do not trust what it issues}')]
 #[Description('Issue the certificate of a site again through DNS. Needed for a site that answers for every name below its domain: such a certificate is not renewed by the web server.')]
 class CertificateCommand extends MigratorCommand
@@ -24,6 +26,10 @@ class CertificateCommand extends MigratorCommand
 
         if ($server?->panel !== Panel::Vito) {
             throw new InvalidArgumentException("{$site->domain} is not on a Vito server.");
+        }
+
+        if ($this->option('auto')) {
+            return ['site' => $site->domain, 'server' => $server->name, ...app(DnsRenewal::class)->install($site, $server)];
         }
 
         set_time_limit(0);

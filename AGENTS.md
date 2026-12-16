@@ -67,7 +67,7 @@ instead of asking them to click. Every command answers in JSON.
 | `php artisan migrator:step <id> [--run] [--done] [--reopen] [--confirm=] [--services=]` | Show a step with its commands, run it, or mark it done. |
 | `php artisan migrator:backups <server> [--apply] [--retry-failed] [--native]` | Backups of the sites of a Vito server; `--apply` has every site backed up nightly (files and databases in one archive, taken by the plugin Backup Policies from 0.2.0 on, not by Vito's own backups); `--retry-failed` takes failed ones again. |
 | `php artisan migrator:readable [server]` | What the web server of a Vito server cannot read below the web roots of its sites and would answer "forbidden" for. Read-only. |
-| `php artisan migrator:certificate <domain> [--drop-delegation] [--staging]` | Issue the certificate of a site on Vito again through DNS. Needed for a site that answers for every name below its domain; such a certificate does not renew by itself. `--drop-delegation` deletes a CNAME at `_acme-challenge` (Forge's), which is a change of live DNS. |
+| `php artisan migrator:certificate <domain> [--auto] [--drop-delegation] [--staging]` | Issue the certificate of a site on Vito again through DNS. Needed for a site that answers for every name below its domain; such a certificate does not renew by itself. `--auto` issues nothing but puts a program on the server that renews it from then on (DNS at bunny.net only); a person runs the printed command and types a scoped key in there, never into the chat. `--drop-delegation` deletes a CNAME at `_acme-challenge` (Forge's), which is a change of live DNS. |
 | `php artisan migrator:plan:discard` | Discard the plan and its progress. |
 
 Rules that are not optional:

@@ -8,11 +8,13 @@ use App\Enums\StepStatus;
 use App\Enums\StepType;
 use App\Exceptions\StepBlocked;
 use App\Models\Connection;
+use App\Models\DnsRecord;
 use App\Models\MigrationStep;
 use App\Models\Server;
 use App\Models\SetupItem;
 use App\Models\Site;
 use App\Services\ConfigBackup;
+use App\Services\DnsRenewal;
 use App\Services\LocalState;
 use App\Services\PlanBuilder;
 use App\Services\ReleaseDeployment;
@@ -543,4 +545,24 @@ test('an application that runs commands of another one does so as the user of th
     expect($bridge())->toBe([]);
     $answer = "failed\n";
     expect($bridge()[0])->toStartWith('! ');
+});
+
+test('a server renews through dns with a limited key that is typed in there and that this machine never sees', function () {
+    $this->app_->update(['current_server_id' => $this->standIn->id]);
+    DnsRecord::query()->create(['provider' => 'bunny', 'account' => 'b1', 'zone_id' => '77', 'zone_domain' => 'app.example', 'record_id' => '1', 'type' => 'A', 'name' => '', 'fqdn' => 'app.example', 'value' => '203.0.113.9']);
+    Process::fake();
+
+    $this->artisan('migrator:certificate', ['domain' => 'app.example', '--auto' => true])->assertSuccessful()
+        ->expectsOutputToContain('ssh -t vito@203.0.113.9 sudo /usr/local/sbin/vito-dns-renewal-app.example key');
+
+    $program = DnsRenewal::program('app.example', '77', 'example.org');
+    File::put($file = storage_path('framework/testing/renewal.sh'), $program);
+    exec('bash -n '.escapeshellarg($file).' 2>&1', $output, $code);
+
+    expect($code)->toBe(0)->and($program)->toStartWith("#!/bin/bash\n")->toContain('ZONE=77')->toContain('ZONE_DOMAIN=example.org')
+        // Only a limited key, and never in the arguments of a process.
+        ->toContain('bnyscpd_*) ;; *)')->toContain("-H @<(printf 'AccessKey: %s\\n' \"\$KEY\")")->not->toContain('-H "AccessKey')
+        ->toContain('certbot reconfigure --cert-name app.example');
+    // Without a connected key of the zone nothing is put there; the token of the account is in no script.
+    Process::assertDidntRun(fn ($process) => str_contains((string) $process->input, 'AccessKey: b'));
 });

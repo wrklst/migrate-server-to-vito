@@ -1,7 +1,10 @@
 <?php
 
+use App\Enums\Mode;
+use App\Enums\Provider;
 use App\Models\AssistantConversation;
 use App\Models\AssistantEvent;
+use App\Models\Connection;
 use App\Services\Assistant\AssistantClient;
 use App\Services\Assistant\ClaudeCode;
 use App\Services\Assistant\Clients;
@@ -289,4 +292,24 @@ test('the uncommitted changes of the repository are listed with their diffs', fu
     expect((new WorkingTree(sys_get_temp_dir()))->changes())->toBeNull();
 
     File::deleteDirectory($repository);
+});
+
+test('in admin mode the assistant is about vito, and may read its state without asking', function () {
+    Connection::for(Provider::Vito)->fill(['credentials' => ['url' => 'https://vito.example', 'token' => 't']])->save();
+    Mode::Admin->activate();
+
+    $command = app(ClaudeCode::class)->command(AssistantConversation::start('gibt es was zu tun?'));
+    $prompt = $command[array_search('--append-system-prompt', $command) + 1];
+
+    expect($prompt)->toContain('VitoDeploy (https://vito.example)')->toContain('"Is there anything to do?" means: what')
+        ->toContain('php artisan admin:status')->toContain('unless they clearly ask about the code of this tool')
+        ->and($command)->toContain('Bash(php artisan admin:status:*)')->toContain('Bash(php artisan admin:sites:*)')
+        // Nothing that changes anything runs without a prompt.
+        ->not->toContain('Bash(php artisan admin:cron:*)')->not->toContain('Bash(php artisan admin:deploy:*)');
+
+    Mode::Migration->activate();
+
+    expect(implode(' ', app(ClaudeCode::class)->command(AssistantConversation::start('x'))))
+        ->toContain('migrating servers from SpinupWP and Laravel Forge')->toContain('Bash(php artisan migrator:status:*)')
+        ->not->toContain('admin:status');
 });

@@ -91,6 +91,8 @@ class ClaudeCode implements AssistantClient
             '--permission-prompt-tool', 'stdio',
             ...($conversation->session_started ? ['--resume', $conversation->session_id] : ['--session-id', $conversation->session_id]),
             ...($model !== '' ? ['--model', $model] : []),
+            // The read-only commands of the mode run without a prompt; "admin:status" and "admin:status --fresh" alike.
+            '--allowedTools', ...array_map(fn (string $command): string => "Bash({$command}:*)", Environment::readOnlyCommands()),
             '--append-system-prompt', Environment::systemPrompt(),
         ];
     }

@@ -3,6 +3,8 @@
 namespace App\Services\Assistant;
 
 use App\Enums\Mode;
+use App\Enums\Provider;
+use App\Models\Connection;
 
 /**
  * What every client gets, whichever program it is: the environment of a login shell and the words about where it runs.
@@ -63,22 +65,57 @@ final class Environment
     }
 
     /**
-     * What the program is told on top of the instructions it reads from the project itself.
+     * What the program is told on top of the instructions it reads from the project itself: what the user is
+     * talking about. In admin mode that is their Vito and its servers, not the code of this tool.
      */
     public static function systemPrompt(): string
     {
-        $mode = Mode::current();
+        $vito = rtrim((string) Connection::for(Provider::Vito)->value('url'), '/') ?: 'not connected yet';
+
+        $context = Mode::current() === Mode::Admin
+            ? [
+                "You are the administrator's assistant for their self-hosted VitoDeploy ({$vito}), which manages their",
+                'servers and sites. Everything the user asks is about that Vito, its servers, sites, deployments, backups',
+                'and updates, unless they clearly ask about the code of this tool. "Is there anything to do?" means: what',
+                'needs attention in Vito. Answer such questions by running `php artisan admin:status` first (it is allowed',
+                'without asking); for a site, `php artisan admin:sites <domain>`. The other admin:* commands, the Vito',
+                'API and SSH to the servers (ssh vito@<ip>) are how you act; AGENTS.md describes them under',
+                '"Operating Vito in admin mode", and AGENTS.local.md holds what is known about this installation.',
+                'Read those files when you are about to change something, not to answer a question.',
+            ]
+            : [
+                'You are the assistant for migrating servers from SpinupWP and Laravel Forge to VitoDeploy with this tool.',
+                'Everything the user asks is about that migration unless they clearly ask about the code of this tool.',
+                'Start with `php artisan migrator:status` (allowed without asking); AGENTS.md under "Operating the',
+                'migrator" describes the commands and the plan, AGENTS.local.md the state of this installation.',
+            ];
 
         return implode("\n", [
-            'You are running inside the web interface of the Vito Migrator, not in a terminal. The user reads your text,',
-            'sees your tool calls and answers permission prompts in the browser. Keep answers short; use Markdown.',
-            "The tool is in {$mode->value} mode. Read AGENTS.md and, if it exists, AGENTS.local.md before acting: their rules",
-            'on what needs the user\'s word (DNS, deleting, destructive steps) hold here exactly as in a terminal.',
-            'This project is the tool itself, and you may work on its code as in a terminal: change it, run the tests',
-            '(php artisan test), the code style (vendor/bin/pint) and the build (npm run build), and php artisan migrate',
-            'for new migrations. The page shows the user your edits as diffs and the uncommitted changes next to the',
-            'conversation. Commit and push only when the user asks for it, and never with failing tests.',
+            ...$context,
+            '',
+            'You are running inside the web interface of this tool, not in a terminal: the user reads your text, sees',
+            'your tool calls and answers permission prompts in the browser. Keep answers short; use Markdown.',
+            'The rules of AGENTS.md on what needs the user\'s word (DNS, deleting, destructive steps, taking sites',
+            'offline) hold here exactly as in a terminal.',
+            '',
+            'Only when the user asks you to change this tool itself: you may work on its code as in a terminal, run',
+            'the tests (php artisan test), the code style (vendor/bin/pint), the build (npm run build) and',
+            'php artisan migrate. Commit and push only when the user asks for it, and never with failing tests.',
+            '',
             'Answer in the language of the user\'s message.',
         ]);
+    }
+
+    /**
+     * Read-only commands of the current mode that run without asking, so a question about the state is answered at
+     * once. Everything that changes something is still asked for.
+     *
+     * @return list<string>
+     */
+    public static function readOnlyCommands(): array
+    {
+        return Mode::current() === Mode::Admin
+            ? ['php artisan admin:status', 'php artisan admin:sites']
+            : ['php artisan migrator:status', 'php artisan migrator:inventory'];
     }
 }

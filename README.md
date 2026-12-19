@@ -19,20 +19,20 @@ runs.
 - **Inventory**: servers and sites from SpinupWP and Forge, matched with Hetzner Cloud servers by IP address and with DNS records
   at bunny.net and Cloudflare.
 - **Setup audit**: page cache, Nginx rules, redirects, password protection, cron, Git deployment, workers, backups,
-  PHP settings. Everything is either carried over, turned into a step for a person, or it **stops the migration**
-  until somebody decided what to do about it.
+  PHP settings. What it finds is either carried over, or it **stops the migration** until somebody decided what to do
+  about it. [Safety](docs/safety.md#what-it-does-not-stop-for) names the exceptions.
 - **Plans** with four strategies: restore in place, rotate, or rebuild a server where it stands without touching
   DNS, from a backup on your machine or from a Hetzner volume next to the server. See [Strategies](docs/strategies.md).
-- **Steps** that call the provider APIs, with a typed confirmation for everything that destroys data or takes
-  sites offline. See [Steps](docs/steps.md).
+- **Steps** that call the provider APIs, with a typed confirmation before sites go offline, a server is wiped or
+  a copy is deleted. See [Steps](docs/steps.md).
 - **The same functions as commands** (`php artisan migrator:*`, JSON output), so an AI assistant can operate it.
 
 Once the servers are on Vito, switch to **admin mode** (the "…" menu, or `php artisan admin:mode admin`). The start
 page then shows what needs attention in Vito (updates, backups, failed deployments, Docker, versions, from the
 [Dashboard plugin](https://github.com/wrklst/vito-dashboard) of each project), the servers with their sites, and what
 an AI assistant can be asked to do: move a site, create one, take a staging site live, deploy, add cron jobs and
-workers, find out why a site fails. The assistant works through `php artisan admin:*` and the Vito API, and asks
-before anything that changes DNS or deletes. The migration stays in the "…" menu.
+workers, find out why a site fails. The assistant works through `php artisan admin:*`, the Vito API and SSH with sudo
+on the servers, and asks before anything that changes DNS or deletes. The migration stays in the "…" menu.
 
 The **Assistant** page runs the local Claude Code in the browser, with your login, like Herd Studio does: you see
 which version and model answer, every tool call and its output, and you answer its permission prompts there. Other
@@ -42,17 +42,17 @@ command line agents like Codex can be added behind the same interface. See [The 
 
 Two things make this tool pleasant, and it was built around both.
 
-**Laravel Herd, ideally Herd Studio.** Herd serves the checkout at a local `.test` domain without any setup, which
-is the only place the web interface answers. In Herd Studio the application, its terminal and an AI assistant sit
+**Laravel Herd, ideally Herd Studio.** Herd serves the checkout at a local `.test` domain. The web interface
+answers only at the address set as `APP_URL`. In Herd Studio the application, its terminal and an AI assistant sit
 next to each other in one window: you look at the plan in the preview while the assistant runs the commands.
 
 **An AI assistant, in concert with you.** A migration is a clear scenario with many small steps and the occasional
 surprise: a site that uses something the tool does not carry over yet, a server that locks you out after a rebuild,
 an API that changed. The assistant reads the plan, runs what is safe, shows you what is not, and when a step stops
 it can look at the cause and extend the tool on the spot, with a test, instead of working around it. You stay the
-one who decides: nothing destructive runs without your explicit yes for that exact server or site. The rules the
-assistant follows are in [`AGENTS.md`](AGENTS.md); how that works in practice is described in
-[Working with an AI assistant](docs/ai-assistant.md).
+one who decides: taking sites offline, detaching or wiping a server, and deleting an old copy or a volume need your
+explicit yes for that exact server or site. The rules the assistant follows are in [`AGENTS.md`](AGENTS.md); how that
+works in practice is described in [Working with an AI assistant](docs/ai-assistant.md).
 
 You can use it without either. Then you click through the plan and run the printed commands yourself.
 
@@ -75,15 +75,15 @@ address: the tool refuses requests for any other host. Then:
 3. Look at **Setup**: what would be lost, per site and server.
 4. Create a **plan** and work through it ([Getting started](docs/getting-started.md)).
 
-"Try it with demo data" on the empty inventory loads an invented inventory. Nothing is sent to any API while demo
-data is loaded.
+"Try it with demo data" on the empty inventory loads an invented inventory. While it is loaded, no step and no sync
+sends anything to an API.
 
 ## Documentation
 
 - [Getting started](docs/getting-started.md): install, connect, sync, first plan
 - [Connections](docs/connections.md): which token is needed for what
-- [Strategies](docs/strategies.md): in place, rotate, and the offline rebuild from a local backup
-- [Steps](docs/steps.md): every step, what it does and what it refuses to do
+- [Strategies](docs/strategies.md): in place, rotate, and the rebuild from a local backup or a Hetzner volume
+- [Steps](docs/steps.md): the steps of a plan, what they do and what they refuse to do
 - [What is carried over](docs/setup.md): the setup audit and what happens to each kind of setup
 - [Commands](docs/commands.md): the `migrator:*` commands
 - [Working with an AI assistant](docs/ai-assistant.md)
@@ -93,8 +93,8 @@ data is loaded.
 
 ## Requirements
 
-PHP 8.3 or newer, Composer, Node.js, SQLite, and on the machine that runs it: `ssh` with a key that is authorised on
-your servers, `tar`, `gzip`, `rsync`, `openssl`. Built and used on macOS with Laravel Herd.
+PHP 8.4.1 or newer, Composer, Node.js, SQLite, and on the machine that runs it: `ssh` with a key that is authorised
+on your servers, `tar`, `gzip`, `rsync`, `openssl`. Built and used on macOS with Laravel Herd.
 
 ## Development
 
@@ -103,7 +103,8 @@ php artisan test     # the whole suite; nothing in it talks to a real provider
 vendor/bin/pint      # code style
 ```
 
-Every behaviour that protects a server or a site has a test. If you extend a step, extend its test.
+Every behaviour that protects a server or a site should have a test; not all have one yet. If you extend a step,
+extend its test, or write the missing one.
 
 ## License
 

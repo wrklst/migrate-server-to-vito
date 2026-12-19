@@ -10,14 +10,20 @@ The tool does what we needed so far. Known gaps:
 - **One PHP version** for every server that comes to Vito, set with the Vito connection (8.5 by default).
   Applications that need an older version have to be updated first. A newer one only works once Vito offers it and
   the package sources of the server's Ubuntu release carry it with the extensions Vito installs.
-- **Vito has no API** for backups, the Security page, automatic updates and auto deployment. Backups are set up
-  through the plugin [Backup Policies](https://github.com/wrklst/vito-backup-policies); for the others the tool
-  leaves a reminder.
+- **Vito has no API** for backups, the Security page, automatic updates and auto deployment. Backups and auto
+  deployment are set up through the plugin [Backup Policies](https://github.com/wrklst/vito-backup-policies), the SSH
+  settings of the Security page are written on the server itself; for automatic updates the tool leaves a reminder.
 - **Source controls**: a site is created from its repository only when the Vito project has a source control whose
   name is the owner of the repository. Otherwise it is created without Git and the tool says so.
-- **Public folder**: the vhost written for sites from SpinupWP serves the root of the site directory.
-- **Forge**: wildcard domains, redirect and security rules, PostgreSQL, Node applications, and processes or jobs
-  that belong to no site on the same server are not carried over.
+- **Forge**: redirect and security rules, PostgreSQL outside Docker, Node applications, wildcards on additional
+  domains, and processes or jobs set up in Forge that belong to no site on the same server are not carried over.
+  Docker, vhosts with rules of their own, PHP settings, the certificate, a mail server and the wildcard of a main
+  domain are carried over by the volume strategy only; more in [What is carried over](setup.md#from-forge) and
+  [Strategies](strategies.md#what-else-comes-along-from-a-forge-server). That strategy cannot take a Forge server with
+  a site that Forge lists as WordPress: its settings cannot be recorded, so the plan stops before the sites go offline.
+  Nor one with a site that has a user of its own (user isolation): there it stops at the latest at the copy to the
+  volume, when the sites are offline already. A WordPress that Forge lists as another kind of site stops nothing, but
+  its database does not come along, unless `--live` moves the whole MySQL.
 - **Downtime of the offline strategy** grows with the size of the sites, because the last backup travels through
   your own connection in both directions.
 - Parts of the tool were built from the documentation and source code of the providers and have tests, but have not

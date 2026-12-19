@@ -24,8 +24,8 @@ about your own installation (which servers are done, what you decided, what was 
 
 ## What stays with you
 
-- **Every destructive step.** Rebuilding a server, removing it from its panel, deleting an old copy, taking sites
-  offline: the assistant needs your yes for that exact step on that exact server or site, in the conversation. "Go
+- **Every destructive step.** Rebuilding a server, removing it from its panel, deleting an old copy or a volume, taking
+  sites offline: the assistant needs your yes for that exact step on that exact server or site, in the conversation. "Go
   ahead with the migration" is not that.
 - **Switching DNS.** Only for the site you asked to go live.
 - **Taking setup on by hand.** That is a promise that a person recreates something; an assistant cannot make it for

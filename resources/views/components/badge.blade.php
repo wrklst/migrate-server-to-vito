@@ -10,4 +10,4 @@
     ][$color];
 @endphp
 
-<span {{ $attributes->class(["inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap border {$classes}"]) }}>{{ $slot }}</span>
+<span {{ $attributes->class(["inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium whitespace-nowrap border {$classes}"]) }}>{{ $slot }}</span>

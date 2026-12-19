@@ -1,5 +1,5 @@
 <x-layouts.app title="Setup">
-    <h1 class="text-2xl font-semibold tracking-tight">Setup</h1>
+    <h1 class="text-[28px] leading-tight font-medium">Setup</h1>
     <p class="mt-1 max-w-3xl text-sm text-stone-600">
         Everything the sites and servers are set up with on their old panel, read during sync. What the migration cannot recreate in Vito yet
         stops the move of that site, or the rebuild of that server, until support for it was added here or you take it on by hand.
@@ -7,14 +7,14 @@
 
     @if ($unsupported->isEmpty() && $automatic->isEmpty())
         <div class="mt-8 rounded-xl border border-dashed border-stone-300 bg-white px-6 py-12 text-center">
-            <h2 class="text-base font-semibold">Nothing inspected yet</h2>
+            <h2 class="text-base font-medium">Nothing inspected yet</h2>
             <p class="mx-auto mt-2 max-w-md text-sm text-stone-600">The setup of every site is read from SpinupWP and Forge when the inventory is synced.</p>
-            <div class="mt-6"><x-button variant="primary" :href="route('dashboard')">Go to the inventory</x-button></div>
+            <div class="mt-6"><x-button variant="primary" :href="route('inventory')">Go to the inventory</x-button></div>
         </div>
     @else
         <section aria-labelledby="unsupported-heading" class="mt-8">
             <div class="flex flex-wrap items-baseline gap-3">
-                <h2 id="unsupported-heading" class="text-lg font-semibold tracking-tight">Not carried over yet</h2>
+                <h2 id="unsupported-heading" class="text-lg font-medium">Not carried over yet</h2>
                 <span class="text-sm text-stone-500">
                     {{ $openCount === 0 ? 'Nothing is stopping the migration.' : "{$openCount} open, each stops its site or server." }}
                 </span>
@@ -29,7 +29,7 @@
                     <div id="{{ $group['key'] }}" class="rounded-xl border border-stone-200 bg-white">
                         <div class="flex flex-wrap items-start gap-x-4 gap-y-2 p-4">
                             <div class="min-w-0 flex-1">
-                                <h3 class="font-semibold">
+                                <h3 class="font-medium">
                                     {{ $group['label'] }}
                                     <span class="ml-1 text-sm font-normal text-stone-500">{{ $group['items']->count() }} {{ Str::plural('use', $group['items']->count()) }}</span>
                                 </h3>
@@ -79,7 +79,7 @@
         </section>
 
         <section aria-labelledby="automatic-heading" class="mt-10">
-            <h2 id="automatic-heading" class="text-lg font-semibold tracking-tight">Carried over, or a step of the plan</h2>
+            <h2 id="automatic-heading" class="text-lg font-medium">Carried over, or a step of the plan</h2>
 
             <div class="mt-3 overflow-hidden rounded-xl border border-stone-200 bg-white">
                 <table class="w-full text-left text-sm">

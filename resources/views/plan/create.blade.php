@@ -1,5 +1,5 @@
 <x-layouts.app title="Plan">
-    <h1 class="text-2xl font-semibold tracking-tight">Create the migration plan</h1>
+    <h1 class="text-[28px] leading-tight font-medium">Create the migration plan</h1>
     <p class="mt-1 max-w-2xl text-sm text-stone-600">
         Rebuilding a machine needs a place for its sites in the meantime. Either the first server is emptied onto the second one on
         their old panel, or the sites are parked on a server that is already on Vito. Creating the plan changes nothing on your servers.
@@ -7,9 +7,9 @@
 
     @if ($servers->count() < ($vitoServers->isEmpty() ? 2 : 1))
         <div class="mt-8 rounded-xl border border-dashed border-stone-300 bg-white px-6 py-12 text-center">
-            <h2 class="text-base font-semibold">At least two SpinupWP or Forge servers are needed</h2>
+            <h2 class="text-base font-medium">At least two SpinupWP or Forge servers are needed</h2>
             <p class="mx-auto mt-2 max-w-md text-sm text-stone-600">Sync the inventory first, so there is one server to empty and one to take its sites.</p>
-            <div class="mt-6"><x-button variant="primary" :href="route('dashboard')">Go to the inventory</x-button></div>
+            <div class="mt-6"><x-button variant="primary" :href="route('inventory')">Go to the inventory</x-button></div>
         </div>
     @else
         <form method="POST" action="{{ route('plan.store') }}" class="mt-8 space-y-8">
@@ -20,7 +20,7 @@
             @endif
 
             <fieldset>
-                <legend class="font-semibold">Where should the sites end up?</legend>
+                <legend class="font-medium">Where should the sites end up?</legend>
                 <div class="mt-3 grid gap-3 md:grid-cols-2">
                     @foreach (\App\Enums\PlanStrategy::cases() as $strategy)
                         <label class="flex cursor-pointer gap-3 rounded-xl border border-stone-200 bg-white p-4 has-checked:border-stone-900 has-checked:bg-stone-100">
@@ -35,7 +35,7 @@
             </fieldset>
 
             <div>
-                <label for="vito_project" class="font-semibold">Which Vito project do the servers go to?</label>
+                <label for="vito_project" class="font-medium">Which Vito project do the servers go to?</label>
                 <p class="mt-1 max-w-2xl text-sm text-stone-600">Rebuilt servers are added to this project. Create one plan per project, with the servers that belong to it.</p>
 
                 @if ($projectsError)
@@ -58,7 +58,7 @@
             </div>
 
             <div>
-                <label for="parking" class="font-semibold">Where are sites parked first?</label>
+                <label for="parking" class="font-medium">Where are sites parked first?</label>
                 <p class="mt-1 max-w-2xl text-sm text-stone-600">
                     Once a server is on Vito it can take the sites of the next one directly. That is the way to go for Forge servers
                     after the first SpinupWP servers were migrated, because sites cannot be staged on a Forge server from here.
@@ -72,7 +72,7 @@
             </div>
 
             <fieldset>
-                <legend class="font-semibold">Order of the servers</legend>
+                <legend class="font-medium">Order of the servers</legend>
                 <p class="mt-1 max-w-2xl text-sm text-stone-600">
                     Number 1 is emptied first, onto number 2 or the parking server, which needs enough free disk space for both.
                     The suggestion starts with the server that uses the least disk space.

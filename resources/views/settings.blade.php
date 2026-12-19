@@ -1,5 +1,5 @@
 <x-layouts.app title="Settings">
-    <h1 class="text-2xl font-semibold tracking-tight">Settings</h1>
+    <h1 class="text-[28px] leading-tight font-medium">Settings</h1>
     <p class="mt-1 max-w-2xl text-sm text-stone-600">
         API keys are stored encrypted in the local database and are never shown again after saving. Saving a connection tests it right away.
     </p>
@@ -10,7 +10,7 @@
 
             <section id="{{ $provider->value }}" aria-labelledby="{{ $provider->value }}-heading" class="grid gap-x-8 gap-y-4 rounded-xl border border-stone-200 bg-white p-5 md:grid-cols-3">
                 <div>
-                    <h2 id="{{ $provider->value }}-heading" class="font-semibold">{{ $provider->label() }}</h2>
+                    <h2 id="{{ $provider->value }}-heading" class="font-medium">{{ $provider->label() }}</h2>
                     <p class="mt-1 text-sm text-stone-600">{{ $provider->description() }}</p>
 
                     <p class="mt-3">

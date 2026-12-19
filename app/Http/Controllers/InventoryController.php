@@ -25,11 +25,11 @@ class InventoryController extends Controller
     public function sync(InventorySync $sync): RedirectResponse
     {
         if (Server::query()->where('is_demo', true)->exists()) {
-            return to_route('dashboard')->with('error', 'Remove the demo data before syncing your real inventory.');
+            return to_route('inventory')->with('error', 'Remove the demo data before syncing your real inventory.');
         }
 
         if (Cache::has(self::RUNNING)) {
-            return to_route('dashboard');
+            return to_route('inventory');
         }
 
         // Forgotten by itself after a while, so a run that died does not keep the next one from starting.
@@ -57,7 +57,7 @@ class InventoryController extends Controller
             }
         });
 
-        return to_route('dashboard');
+        return to_route('inventory');
     }
 
     /**
@@ -65,24 +65,24 @@ class InventoryController extends Controller
      */
     public function show(): RedirectResponse
     {
-        return to_route('dashboard');
+        return to_route('inventory');
     }
 
     public function loadDemo(DemoData $demo): RedirectResponse
     {
         if (Server::query()->exists()) {
-            return to_route('dashboard')->with('error', 'Demo data can only be loaded into an empty inventory.');
+            return to_route('inventory')->with('error', 'Demo data can only be loaded into an empty inventory.');
         }
 
         $demo->load();
 
-        return to_route('dashboard')->with('success', 'Demo data loaded. Nothing is sent to any API while it is in place.');
+        return to_route('inventory')->with('success', 'Demo data loaded. Nothing is sent to any API while it is in place.');
     }
 
     public function clearDemo(DemoData $demo): RedirectResponse
     {
         $demo->clear();
 
-        return to_route('dashboard')->with('success', 'Demo data removed.');
+        return to_route('inventory')->with('success', 'Demo data removed.');
     }
 }

@@ -1,7 +1,7 @@
 <?php
 
 test('the tool answers local requests to the herd domain', function () {
-    $this->get('/')->assertOk();
+    $this->get('/inventory')->assertOk();
 });
 
 test('requests that came through a proxy or tunnel are refused', function () {

@@ -21,3 +21,17 @@ exactly as the step shows it.
 
 Backups and restores run for minutes to hours. Run those steps from the command line, not in the browser, and give
 them time.
+
+## Admin mode
+
+Once the servers are on Vito, `php artisan admin:mode admin` makes the tool a console for Vito. These commands ask
+Vito, not the inventory of the migration, and answer in JSON like the others.
+
+| Command | Purpose |
+| --- | --- |
+| `admin:status [--fresh]` | What needs attention and what is in order, from the Dashboard plugin of every project |
+| `admin:sites [domain] [--server=]` | Servers and sites; with a domain its server, user, path, repository, cron jobs and workers |
+| `admin:deploy <domain> [--no-wait]` | Deploy a site and wait for the result |
+| `admin:cron <domain> [--add=] [--every=]` | List or add cron jobs, as the user of the site |
+| `admin:worker <domain> [--add=] [--processes=] [--name=]` | List or add workers, as the user of the site |
+| `admin:mode [admin\|migration]` | Show or switch the mode |

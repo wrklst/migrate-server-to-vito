@@ -27,6 +27,13 @@ runs.
   sites offline. See [Steps](docs/steps.md).
 - **The same functions as commands** (`php artisan migrator:*`, JSON output), so an AI assistant can operate it.
 
+Once the servers are on Vito, switch to **admin mode** (the "…" menu, or `php artisan admin:mode admin`). The start
+page then shows what needs attention in Vito (updates, backups, failed deployments, Docker, versions, from the
+[Dashboard plugin](https://github.com/wrklst/vito-dashboard) of each project), the servers with their sites, and what
+an AI assistant can be asked to do: move a site, create one, take a staging site live, deploy, add cron jobs and
+workers, find out why a site fails. The assistant works through `php artisan admin:*` and the Vito API, and asks
+before anything that changes DNS or deletes. The migration stays in the "…" menu.
+
 ## How it is meant to be used
 
 Two things make this tool pleasant, and it was built around both.
@@ -60,11 +67,11 @@ With Herd, park or link the directory and open `http://migrate-server-to-vito.te
 address: the tool refuses requests for any other host. Then:
 
 1. Open **Settings** and connect the providers ([Connections](docs/connections.md)).
-2. Press **Sync** on the dashboard. This only reads.
+2. Press **Sync inventory** on the inventory page. This only reads.
 3. Look at **Setup**: what would be lost, per site and server.
 4. Create a **plan** and work through it ([Getting started](docs/getting-started.md)).
 
-"Try it with demo data" on the empty dashboard loads an invented inventory. Nothing is sent to any API while demo
+"Try it with demo data" on the empty inventory loads an invented inventory. Nothing is sent to any API while demo
 data is loaded.
 
 ## Documentation

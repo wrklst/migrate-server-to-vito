@@ -337,6 +337,102 @@ class VitoClient extends ApiClient
         $this->forServer($server)->delete("sites/{$siteId}");
     }
 
+    /*
+     * Admin mode works on what Vito knows now, by the IDs Vito gives, and not on the inventory of the migration.
+     */
+
+    /**
+     * What needs attention in a project, as the Dashboard plugin of Vito sees it. Null where that plugin is not
+     * installed.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function attention(int $projectId): ?array
+    {
+        try {
+            return $this->project($projectId)->get('attention')->json();
+        } catch (RequestException $exception) {
+            if ($exception->response->status() === 404) {
+                return null;
+            }
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function projectServers(int $projectId): array
+    {
+        return $this->paginate($this->project($projectId), 'servers');
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function serverSites(int $projectId, int $serverId): array
+    {
+        return $this->paginate($this->onServer($projectId, $serverId), 'sites');
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function serverCronJobs(int $projectId, int $serverId): array
+    {
+        return $this->paginate($this->onServer($projectId, $serverId), 'cron-jobs');
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function serverWorkers(int $projectId, int $serverId): array
+    {
+        return $this->paginate($this->onServer($projectId, $serverId), 'workers');
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function addCronJob(int $projectId, int $serverId, string $user, string $command, string $expression): array
+    {
+        return $this->unwrap($this->onServer($projectId, $serverId)->post('cron-jobs', ['command' => $command, 'user' => $user, 'frequency' => $expression])->throw());
+    }
+
+    /**
+     * A process Supervisor keeps running, started now and again after it stops.
+     *
+     * @return array<string, mixed>
+     */
+    public function addWorker(int $projectId, int $serverId, int $siteId, string $name, string $user, string $command, int $processes = 1): array
+    {
+        return $this->unwrap($this->onServer($projectId, $serverId)->post("workers/{$siteId}", [
+            'name' => $name, 'command' => $command, 'user' => $user, 'numprocs' => $processes, 'auto_start' => true, 'auto_restart' => true,
+        ])->throw());
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function deploy(int $projectId, int $serverId, int $siteId): array
+    {
+        return $this->unwrap($this->onServer($projectId, $serverId)->post("sites/{$siteId}/deployments")->throw());
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function deployment(int $projectId, int $serverId, int $siteId, int $deploymentId): array
+    {
+        return $this->unwrap($this->onServer($projectId, $serverId)->get("sites/{$siteId}/deployments/{$deploymentId}")->throw());
+    }
+
+    private function onServer(int $projectId, int $serverId): PendingRequest
+    {
+        return $this->request("projects/{$projectId}/servers/{$serverId}");
+    }
+
     /**
      * @return list<array<string, mixed>>
      */

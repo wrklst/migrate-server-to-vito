@@ -46,6 +46,51 @@ php artisan boost:install
 Boost replaces these bootstrap instructions with guidelines tailored to the application. After installation, read `AGENTS.md` again and continue with the user's original request using the generated guidelines.
 </laravel-boost-guidelines>
 
+# Two modes
+
+The tool runs in one of two modes, set with `php artisan admin:mode [admin|migration]` or in the "…" menu:
+
+- **Migration mode** (a fresh installation): bring servers from SpinupWP and Forge to Vito. See "Operating the
+  migrator" below.
+- **Admin mode** (once the servers are on Vito): look after them through Vito with the user. The start page is a
+  dashboard of what needs attention and what the assistant can be asked to do; the migration pages are in the "…"
+  menu. See "Operating Vito in admin mode".
+
+Check the mode first (`admin:mode`). In admin mode the inventory of the migration is history: what Vito says now
+counts, so use the `admin:*` commands, which ask Vito, and not `migrator:inventory`.
+
+# Operating Vito in admin mode
+
+| Command | Purpose |
+| --- | --- |
+| `php artisan admin:status [--fresh]` | What needs attention (updates, backups, failed deployments, Docker, versions), what is in order, counts. Start here. From the Dashboard plugin of every Vito project; kept for 10 minutes unless `--fresh`. |
+| `php artisan admin:sites [domain] [--server=]` | Servers and sites as Vito knows them; with a domain: its server, IP, user, path, repository, cron jobs, workers and how to log in. |
+| `php artisan admin:deploy <domain> [--no-wait]` | Deploy a site and wait until it finished or failed. Changes the live site. |
+| `php artisan admin:cron <domain> [--add=] [--every="* * * * *"]` | Cron jobs of the site; `--add` adds one as the user of the site, never twice. |
+| `php artisan admin:worker <domain> [--add=] [--processes=1] [--name=]` | Workers (Supervisor) of the site; `--add` adds one as the user of the site. |
+| `php artisan admin:mode [admin\|migration]` | Show or switch the mode. |
+
+What is not a command is done with the Vito API (`App\Services\Clients\VitoClient`, see `VitoAdmin::locate()` for
+the IDs) or over SSH: `ssh vito@<ip>`, sudo works, commands of a site run as its user (`sudo -u <user>`).
+
+Rules in admin mode, in addition to the general rules below:
+
+- **Read first, then act.** Find the site with `admin:sites <domain>` before changing it, and check the result after
+  (the page answers, the cron job ran, the deployment finished).
+- **DNS, deleting and anything that takes a site offline** only on the user's word for that exact site in the current
+  conversation: deleting a site, a database, a user or files, switching DNS, removing a redirect or alias that is in
+  use. Before deleting DNS records, find out what depends on them.
+- **Back up before changing a live site by hand**: a dump of its database and a copy of the vhost go to `/root/` on
+  the server with a dated name; say where.
+- **Vito keeps its own records.** A change made by hand on a server (a vhost, a renamed directory, a site moved
+  between users) leaves Vito with the old facts. Say what in Vito no longer matches, and how to fix it there.
+  Never use "Delete site" in Vito for a site whose vhost or files now serve something else.
+- **Hand-written vhosts.** Sites migrated by this tool have Vito's vhost generation switched off; their nginx files
+  are edited on the server (`nginx -t` before every reload).
+- **Laravel sites** need `schedule:run` every minute and a worker for every queue that is not `sync`; Horizon,
+  Reverb and Inertia SSR where the application uses them. `admin:sites <domain>` shows what is there.
+- **What the tool cannot do yet** belongs in a command or in `VitoAdmin`, with a test, when it will be needed again.
+
 # Operating the migrator
 
 This app migrates servers from SpinupWP and Forge to a self-hosted Vito instance by recycling Hetzner machines.

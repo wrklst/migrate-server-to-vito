@@ -2,41 +2,57 @@
 
 namespace App\Http\Controllers;
 
-use App\Enums\Provider;
-use App\Enums\StepStatus;
-use App\Models\Connection;
-use App\Models\DnsRecord;
-use App\Models\MigrationPlan;
-use App\Models\Server;
-use App\Models\SetupItem;
-use App\Models\Site;
-use Illuminate\Support\Facades\Cache;
+use App\Enums\Mode;
+use App\Services\Tasks;
+use App\Services\VitoAdmin;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
 use Illuminate\View\View;
+use Throwable;
 
+/**
+ * The start page. In admin mode: what needs attention in Vito and what the assistant can do. In migration mode
+ * the inventory, where a migration starts.
+ */
 class DashboardController extends Controller
 {
-    public function __invoke(): View
+    public function __invoke(VitoAdmin $admin): View|RedirectResponse
     {
-        $plan = MigrationPlan::query()->latest('id')->first();
-        $known = DnsRecord::query()->pluck('fqdn')->flip();
+        if (Mode::current() === Mode::Migration) {
+            return to_route('inventory');
+        }
+
+        try {
+            $overview = $admin->overview();
+        } catch (Throwable $exception) {
+            // Vito not connected yet: the page says so instead of failing.
+            $overview = null;
+            $error = $exception->getMessage();
+        }
 
         return view('dashboard', [
-            'syncRunningSince' => Cache::get(InventoryController::RUNNING),
-            'syncResult' => Cache::get(InventoryController::RESULT),
-            'connections' => collect(Provider::cases())->map(fn (Provider $provider) => Connection::for($provider)),
-            'servers' => Server::query()
-                ->with(['sites' => fn ($query) => $query->orderBy('domain'), 'sites.targetServer', 'sites.originServer'])
-                ->withCount('originalSites')
-                ->orderBy('name')
-                ->get(),
-            'siteCount' => Site::query()->count(),
-            'blocked' => SetupItem::query()->blocking()->whereNotNull('site_id')->selectRaw('site_id, count(*) as open')->groupBy('site_id')->pluck('open', 'site_id'),
-            'sitesWithoutDns' => DnsRecord::query()->exists()
-                ? Site::query()->orderBy('domain')->pluck('domain')->reject(fn (string $domain) => $known->has($domain))->values()
-                : collect(),
-            'plan' => $plan,
-            'stepCount' => $plan?->steps()->count() ?? 0,
-            'finishedStepCount' => $plan?->steps()->whereIn('status', [StepStatus::Done, StepStatus::Skipped])->count() ?? 0,
+            'overview' => $overview,
+            'error' => $overview['error'] ?? $error ?? null,
+            'tasks' => Tasks::all(),
         ]);
+    }
+
+    public function refresh(VitoAdmin $admin): RedirectResponse
+    {
+        try {
+            $admin->overview(fresh: true);
+        } catch (Throwable) {
+            // The page shows what went wrong.
+        }
+
+        return to_route('dashboard');
+    }
+
+    public function mode(Request $request): RedirectResponse
+    {
+        $mode = Mode::from($request->validate(['mode' => 'required|in:admin,migration'])['mode']);
+        $mode->activate();
+
+        return to_route($mode === Mode::Admin ? 'dashboard' : 'inventory')->with('success', "{$mode->label()} mode.");
     }
 }

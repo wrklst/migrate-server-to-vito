@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\InventoryController;
+use App\Http\Controllers\InventoryPageController;
 use App\Http\Controllers\PlanController;
 use App\Http\Controllers\SettingsController;
 use App\Http\Controllers\SetupController;
@@ -9,6 +10,10 @@ use App\Http\Controllers\StepController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/', DashboardController::class)->name('dashboard');
+Route::post('/refresh', [DashboardController::class, 'refresh'])->name('dashboard.refresh');
+Route::post('/mode', [DashboardController::class, 'mode'])->name('mode');
+
+Route::get('/inventory', InventoryPageController::class)->name('inventory');
 
 Route::post('/inventory/sync', [InventoryController::class, 'sync'])->name('inventory.sync');
 Route::get('/inventory/sync', [InventoryController::class, 'show']);

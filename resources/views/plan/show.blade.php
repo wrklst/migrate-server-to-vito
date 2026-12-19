@@ -5,7 +5,7 @@
 <x-layouts.app title="Plan">
     <div class="flex flex-wrap items-end justify-between gap-4">
         <div>
-            <h1 class="text-2xl font-semibold tracking-tight">Migration plan</h1>
+            <h1 class="text-[28px] leading-tight font-medium">Migration plan</h1>
             <p class="mt-1 text-sm text-stone-600">
                 {{ $plan->strategy->label() }} · {{ $plan->vito_project_name ? "Vito project {$plan->vito_project_name}" : 'no Vito project chosen' }} · {{ $finishedStepCount }} of {{ $stepCount }} steps done.
                 Steps within a block run top to bottom; blocks of different sites can be worked on side by side.
@@ -32,7 +32,7 @@
 
             <section aria-labelledby="round-{{ $number }}">
                 <div class="flex items-baseline gap-3">
-                    <h2 id="round-{{ $number }}" class="text-lg font-semibold tracking-tight">
+                    <h2 id="round-{{ $number }}" class="text-lg font-medium">
                         <span class="text-stone-400">{{ $number }}.</span> {{ $roundSteps->first()->round_title }}
                     </h2>
                     <span class="text-sm text-stone-500 tabular-nums">{{ $roundDone }}/{{ $roundSteps->count() }}</span>
@@ -69,7 +69,7 @@
                                     <li id="step-{{ $step->id }}" class="px-4 py-3 target:bg-amber-50/60">
                                         <div class="flex flex-wrap items-start gap-x-3 gap-y-2">
                                             <span @class([
-                                                'mt-0.5 grid size-5 shrink-0 place-items-center rounded-full text-[11px] font-semibold',
+                                                'mt-0.5 grid size-5 shrink-0 place-items-center rounded-full text-xs font-medium',
                                                 'bg-emerald-500 text-white' => $step->status === StepStatus::Done,
                                                 'bg-red-500 text-white' => $step->status === StepStatus::Failed,
                                                 'bg-sky-500 text-white' => $step->status === StepStatus::Waiting,

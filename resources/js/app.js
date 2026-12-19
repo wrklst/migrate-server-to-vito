@@ -17,19 +17,22 @@ document.addEventListener('click', async (event) => {
     if (toggle) {
         setExpanded(toggle, toggle.getAttribute('aria-expanded') !== 'true');
     }
+
+    // The "…" menu opens by itself (it is a <details>) and closes on any click outside it.
+    document.querySelectorAll('details[data-menu][open]').forEach((menu) => {
+        if (!menu.contains(event.target)) {
+            menu.open = false;
+        }
+    });
 });
 
-function setExpanded(toggle, expanded) {
-    toggle.setAttribute('aria-expanded', String(expanded));
-    document.getElementById(toggle.getAttribute('aria-controls')).hidden = !expanded;
-}
-
-// After a step form reloads the plan, show the step that was just worked on.
-if (location.hash.startsWith('#step-')) {
-    const step = document.querySelector(location.hash);
-
-    if (step) {
-        setExpanded(step.closest('[data-group]').querySelector('[data-group-toggle]'), true);
-        step.scrollIntoView({ block: 'center' });
+document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') {
+        return;
     }
-}
+
+    document.querySelectorAll('details[data-menu][open]').forEach((menu) => {
+        menu.open = false;
+        menu.querySelector('summary').focus();
+    });
+});

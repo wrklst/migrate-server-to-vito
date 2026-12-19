@@ -87,6 +87,18 @@ test('the dashboard says when vito does not answer, and keeps no such answer', f
 
     $this->get('/')->assertOk()->assertSee('Vito does not answer (502)')->assertSee('Ask the assistant');
     expect(Cache::has(VitoAdmin::CACHE_KEY))->toBeFalse();
+    // Asked three times before giving up.
+    Http::assertSentCount(3);
+});
+
+test('a connection that failed for a moment is tried again', function () {
+    fakeVito([
+        'vito.test/api/projects?page=1' => Http::sequence()->push('Gateway Timeout', 504)->push([['id' => 1, 'name' => 'Clients'], ['id' => 2, 'name' => 'Internal']]),
+    ]);
+
+    [$exitCode, $answer] = admin('status');
+
+    expect($exitCode)->toBe(0)->and($answer)->not->toHaveKey('error')->and($answer['counts']['projects'])->toBe(2);
 });
 
 test('the same figure of several projects is added up and written as the plugin writes it', function () {

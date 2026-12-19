@@ -56,7 +56,9 @@ class Runner
         [$this->stdin, $stdout, $stderr] = $pipes;
         stream_set_blocking($stdout, false);
         stream_set_blocking($stderr, false);
-        $conversation->update(['pid' => proc_get_status($process)['pid'], 'heartbeat_at' => now(), 'client_version' => $this->client->version()]);
+        // The runner is what has to stay alive; the program is its child.
+        $conversation->update(['pid' => getmypid(), 'heartbeat_at' => now(), 'client_version' => $this->client->version()]);
+        $this->log($conversation, 'started '.$this->client->name().' (pid '.proc_get_status($process)['pid'].')');
 
         foreach ($this->client->lines($conversation, (string) $message->payload['text']) as $line) {
             $this->send($line);
@@ -114,6 +116,8 @@ class Runner
             if (! $finished) {
                 $this->event($conversation, 'error', ['message' => trim("{$this->client->name()} stopped before the turn was through.\n".trim($errors))]);
             }
+
+            $this->log($conversation, $finished ? 'turn finished' : 'turn ended without a result: '.trim($errors));
         } catch (Throwable $exception) {
             $this->event($conversation, 'error', ['message' => 'The runner failed: '.$exception->getMessage()]);
         } finally {
@@ -204,6 +208,15 @@ class Runner
     private function event(AssistantConversation $conversation, string $kind, array $payload): void
     {
         AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => $kind, 'payload' => $payload]);
+    }
+
+    private function log(AssistantConversation $conversation, string $line): void
+    {
+        if (app()->runningUnitTests()) {
+            return;
+        }
+
+        @file_put_contents(storage_path("logs/assistant-{$conversation->id}.log"), '['.now()->toDateTimeString()."] {$line}\n", FILE_APPEND);
     }
 
     /**

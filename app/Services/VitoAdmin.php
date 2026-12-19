@@ -89,7 +89,8 @@ class VitoAdmin
     }
 
     /**
-     * Ask Vito, and wait for it where it asks to slow down.
+     * Ask Vito, and wait for it where it asks to slow down or where the way to it failed for a moment: a Vito behind a
+     * tunnel sometimes misses one connection out of a burst (502 to 504), and the same request a moment later works.
      *
      * @template T
      *
@@ -102,11 +103,14 @@ class VitoAdmin
             try {
                 return $request();
             } catch (RequestException $exception) {
-                if ($exception->response->status() !== 429 || $attempt >= 4) {
+                $status = $exception->response->status();
+                $passing = in_array($status, [502, 503, 504], true);
+
+                if (! ($status === 429 || $passing) || $attempt >= ($passing ? 3 : 4)) {
                     throw $exception;
                 }
 
-                sleep(app()->runningUnitTests() ? 0 : 15);
+                sleep(app()->runningUnitTests() ? 0 : ($passing ? 2 : 15));
             }
         }
     }

@@ -12,6 +12,12 @@ if (root) {
     let status = root.dataset.status;
     let timer = null;
 
+    // The box grows with what is typed into it.
+    function grow() {
+        textarea.style.height = 'auto';
+        textarea.style.height = `${Math.min(textarea.scrollHeight, 256)}px`;
+    }
+
     const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf };
 
     const fragment = (html) => {
@@ -67,6 +73,10 @@ if (root) {
             const follow = nearBottom();
 
             transcript.querySelector(':scope > .max-w-xl')?.remove();
+
+            if (data.events.some((event) => event.kind === 'user' && !document.getElementById(`event-${event.id}`))) {
+                transcript.querySelectorAll('[data-optimistic]').forEach((element) => element.remove());
+            }
 
             for (const event of data.events) {
                 const existing = document.getElementById(`event-${event.id}`);
@@ -130,23 +140,60 @@ if (root) {
         poll();
     });
 
+    const errorBox = (message) => {
+        composer.querySelector('[data-error]')?.remove();
+
+        if (message) {
+            const box = document.createElement('p');
+            box.dataset.error = '';
+            box.className = 'px-2 pb-1 text-sm text-red-700';
+            box.textContent = message;
+            composer.prepend(box);
+        }
+    };
+
     const send = async () => {
         const message = textarea.value.trim();
 
-        if (!message || status === 'running') {
+        if (!message) {
+            return;
+        }
+
+        if (status === 'running') {
+            errorBox('Claude is still working on the last message. Wait for it, or press Stop.');
+
             return;
         }
 
         const conversation = composer.querySelector('input[name="conversation"]')?.value;
         const model = composer.querySelector('select[name="model"]')?.value;
-        textarea.disabled = true;
 
-        const response = await fetch(composer.action, { method: 'POST', headers, body: JSON.stringify({ message, conversation, model }) });
-        const data = await response.json();
-        textarea.disabled = false;
+        // The message shows at once and the box is empty again; if it cannot be sent, the text comes back.
+        errorBox(null);
+        textarea.value = '';
+        grow();
+        const pending = fragment('<div data-optimistic><div class="ml-auto max-w-[85%] rounded-2xl bg-stone-900/[0.04] px-4 py-3 text-[15px] whitespace-pre-wrap text-stone-900"></div></div>');
+        pending.firstElementChild.textContent = message;
+        transcript.querySelector(':scope > .max-w-xl')?.remove();
+        transcript.append(pending);
+        window.scrollTo({ top: document.body.scrollHeight });
 
-        if (!response.ok) {
-            alert(data.error || data.message || 'The message could not be sent.');
+        let data = {};
+        let ok = false;
+
+        try {
+            const response = await fetch(composer.action, { method: 'POST', headers, body: JSON.stringify({ message, conversation, model }) });
+            data = await response.json();
+            ok = response.ok;
+        } catch {
+            data = { error: 'The message could not be sent. Is the tool still running?' };
+        }
+
+        if (!ok) {
+            pending.remove();
+            textarea.value = message;
+            grow();
+            errorBox(data.error || data.message || 'The message could not be sent.');
 
             return;
         }
@@ -158,9 +205,8 @@ if (root) {
             return;
         }
 
-        textarea.value = '';
         setStatus('running');
-        poll().then(() => window.scrollTo({ top: document.body.scrollHeight }));
+        poll();
     };
 
     composer.addEventListener('submit', (event) => {
@@ -168,18 +214,15 @@ if (root) {
         send();
     });
 
+    // Enter sends, Shift+Enter starts a new line; Cmd+Enter sends too. Not while a word is being composed (accents,
+    // Japanese input).
     textarea.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
             send();
         }
     });
 
-    // The box grows with what is typed into it.
-    const grow = () => {
-        textarea.style.height = 'auto';
-        textarea.style.height = `${Math.min(textarea.scrollHeight, 256)}px`;
-    };
     textarea.addEventListener('input', grow);
     grow();
 

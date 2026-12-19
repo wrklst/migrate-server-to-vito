@@ -14,6 +14,12 @@ class AssistantRunCommand extends Command
 {
     public function handle(Runner $runner): int
     {
+        // A session of its own: Herd restarts its PHP now and then, and macOS ends every process of the old process
+        // group with it. The turn has to outlive that.
+        if (function_exists('posix_setsid')) {
+            @posix_setsid();
+        }
+
         $conversation = AssistantConversation::query()->find($this->argument('conversation'));
 
         if ($conversation === null) {

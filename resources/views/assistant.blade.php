@@ -86,7 +86,7 @@
                             @endforeach
                         </select>
                     @endunless
-                    <span class="font-mono text-xs text-stone-400"><kbd class="rounded border border-stone-900/12 px-1">⌘</kbd> <kbd class="rounded border border-stone-900/12 px-1">↵</kbd> to send</span>
+                    <span class="font-mono text-xs text-stone-400"><kbd class="rounded border border-stone-900/12 px-1">↵</kbd> to send · <kbd class="rounded border border-stone-900/12 px-1">⇧</kbd> <kbd class="rounded border border-stone-900/12 px-1">↵</kbd> new line</span>
                     <button type="button" data-stop @class(['ml-auto rounded-lg border border-stone-900/12 px-3 py-1.5 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50', 'hidden' => ! $conversation?->isRunning()])>Stop</button>
                     <button type="submit" data-send @disabled(! $available) @class(['rounded-lg bg-stone-900 px-3 py-1.5 text-sm font-medium text-white transition-[background-color,transform] duration-150 hover:bg-stone-700 active:scale-[0.98] disabled:opacity-40', 'ml-auto' => ! $conversation?->isRunning()])>Send</button>
                 </div>

@@ -18,6 +18,8 @@ use Illuminate\Support\Str;
  * @property ?string $client_version
  * @property ?string $requested_model
  * @property ?string $model
+ * @property string $permission_mode ask, auto
+ * @property ?list<array{type: string, rules?: list<array{toolName: string, ruleContent?: string}>, directories?: list<string>}> $allowed_rules
  * @property string $status idle, running
  * @property ?int $pid
  * @property bool $stop_requested
@@ -32,18 +34,35 @@ class AssistantConversation extends Model
 
     public const string RUNNING = 'running';
 
-    protected $fillable = ['session_id', 'session_started', 'title', 'client', 'client_version', 'requested_model', 'model', 'status', 'pid', 'stop_requested', 'heartbeat_at', 'cost_usd'];
+    /** Every action that needs a permission is asked for. */
+    public const string ASK = 'ask';
 
-    protected $attributes = ['status' => self::IDLE];
+    /** Actions are allowed by themselves; only risky ones are asked for (see Risk). */
+    public const string AUTO = 'auto';
 
-    public static function start(string $firstMessage, string $client = 'claude', ?string $model = null): self
+    protected $fillable = ['session_id', 'session_started', 'title', 'client', 'client_version', 'requested_model', 'model', 'permission_mode', 'allowed_rules', 'status', 'pid', 'stop_requested', 'heartbeat_at', 'cost_usd'];
+
+    protected $attributes = ['status' => self::IDLE, 'permission_mode' => self::ASK];
+
+    public static function start(string $firstMessage, string $client = 'claude', ?string $model = null, string $permissionMode = self::ASK): self
     {
         return static::query()->create([
             'session_id' => (string) Str::uuid(),
             'title' => Str::limit(trim((string) preg_replace('/\s+/', ' ', $firstMessage)), 70),
             'client' => $client,
             'requested_model' => $model ?: null,
+            'permission_mode' => in_array($permissionMode, [self::ASK, self::AUTO], true) ? $permissionMode : self::ASK,
         ]);
+    }
+
+    /**
+     * Keep what the user allowed for the whole conversation, so the next turn gets it again.
+     *
+     * @param  list<array<string, mixed>>  $rules
+     */
+    public function allowForConversation(array $rules): void
+    {
+        $this->update(['allowed_rules' => array_values(array_unique([...($this->allowed_rules ?? []), ...$rules], SORT_REGULAR))]);
     }
 
     /**
@@ -80,6 +99,7 @@ class AssistantConversation extends Model
             'stop_requested' => 'boolean',
             'heartbeat_at' => 'datetime',
             'cost_usd' => 'float',
+            'allowed_rules' => 'array',
         ];
     }
 }

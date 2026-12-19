@@ -7,6 +7,12 @@ stream-json`). Every permission prompt it would show in a terminal comes to the 
 (`--permission-prompt-tool stdio`): allow once, allow for this conversation (kept for the session only, never written
 into the project's settings), or decline.
 
+- **Ask every time** or **Auto, ask before risky**, per conversation, switched at any time in the message box. In
+  auto mode the page answers Claude Code's permission prompts itself and allows what is not risky; deleting, DNS,
+  pushing, deploying, stopping services, migration steps, `--force`/`--confirm`, files outside the project and
+  `.env` still come to you, with the reason (`App\Services\Assistant\Risk`). Claude Code's own `auto` mode is not
+  used: in a test it let `sudo rm -rf` on a production server through without asking.
+- "Allow for this conversation" holds for every later turn of it, not only the current one.
 - The page always shows which program, which version and which model answer, like
   `Claude Code 2.1.347 · claude-opus-5-5`. A new conversation can choose a model.
 - Each message starts a runner in the background (`php artisan assistant:run <id>`) that holds the program for one

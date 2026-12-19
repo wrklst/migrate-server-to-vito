@@ -8,6 +8,7 @@ use App\Models\Connection;
 use App\Services\Assistant\AssistantClient;
 use App\Services\Assistant\ClaudeCode;
 use App\Services\Assistant\Clients;
+use App\Services\Assistant\Risk;
 use App\Services\Assistant\Runner;
 use App\Services\Assistant\WorkingTree;
 use Illuminate\Support\Facades\File;
@@ -312,4 +313,73 @@ test('in admin mode the assistant is about vito, and may read its state without 
     expect(implode(' ', app(ClaudeCode::class)->command(AssistantConversation::start('x'))))
         ->toContain('migrating servers from SpinupWP and Laravel Forge')->toContain('Bash(php artisan migrator:status:*)')
         ->not->toContain('admin:status');
+});
+
+test('risky actions are told apart from the rest', function (string $tool, array $input, ?string $reason) {
+    // Paths of the project are given relative to it: the list is read before the application starts.
+    if (isset($input['file_path']) && ! str_starts_with($input['file_path'], '/')) {
+        $input['file_path'] = base_path($input['file_path']);
+    }
+
+    expect(Risk::reason($tool, $input))->toBe($reason);
+})->with([
+    'a status' => ['Bash', ['command' => 'php artisan admin:status --fresh'], null],
+    'reading on a server' => ['Bash', ['command' => "ssh vito@203.0.113.1 'wp plugin list --path=/home/a/a.example'"], null],
+    'tests' => ['Bash', ['command' => 'php artisan test --compact'], null],
+    'deleting on a server' => ['Bash', ['command' => "ssh vito@203.0.113.1 'sudo rm -rf /home/old'"], 'It deletes files.'],
+    'pushing' => ['Bash', ['command' => 'git add -A && git commit -m x && git push'], 'It changes the repository beyond this machine, or throws work away.'],
+    'deploying' => ['Bash', ['command' => 'php artisan admin:deploy shop.example'], 'It deploys a live site or switches the mode.'],
+    'a step of the migration' => ['Bash', ['command' => 'php artisan migrator:step 12 --run --confirm=web-1'], 'It forces or confirms a destructive step.'],
+    'DNS' => ['Bash', ['command' => 'curl -s https://api.bunny.net/dnszone'], 'It may change DNS.'],
+    'rewriting a database' => ['Bash', ['command' => 'wp search-replace old.example new.example'], 'It rewrites a database.'],
+    'trying a rewrite' => ['Bash', ['command' => 'wp search-replace old.example new.example --dry-run'], null],
+    'a service' => ['Bash', ['command' => 'sudo systemctl restart nginx'], 'It stops or restarts a service.'],
+    'editing the project' => ['Edit', ['file_path' => 'app/Models/Site.php'], null],
+    'editing the settings' => ['Edit', ['file_path' => '.env'], 'It changes the settings, the rules or the git data of this project.'],
+    'writing elsewhere' => ['Write', ['file_path' => '/etc/hosts'], 'It changes a file outside this project.'],
+]);
+
+test('in auto mode what is not risky is allowed by itself', function () {
+    $conversation = conversationAsking('ask');
+    $conversation->update(['permission_mode' => AssistantConversation::AUTO]);
+
+    app(Runner::class)->run($conversation);
+
+    expect($conversation->events()->where('kind', 'permission')->sole())->status->toBe(AssistantEvent::ALLOWED)->payload->toHaveKey('automatic', true)
+        ->and($conversation->events()->where('kind', 'tool_result')->sole()->payload['content'])->toContain('"behavior":"allow"');
+
+    $this->get(route('assistant.show', $conversation))->assertSee('Allowed automatically: Bash')
+        ->assertSee('<option value="auto" selected>', false);
+});
+
+test('in auto mode a risky action still waits for the user, with the reason', function () {
+    $conversation = conversationAsking('risky');
+    $conversation->update(['permission_mode' => AssistantConversation::AUTO]);
+
+    app(Runner::class)->run($conversation);
+
+    // It was not allowed; it waited until it was withdrawn, and said why it was asked.
+    expect($conversation->events()->where('kind', 'permission')->sole())->status->toBe(AssistantEvent::CANCELLED)
+        ->payload->toHaveKey('risk', 'It deletes files.');
+});
+
+test('the mode is switched from the page, and what is allowed for a conversation holds for its next turns', function () {
+    $conversation = AssistantConversation::start('x');
+    $this->patchJson(route('assistant.permissions', $conversation), ['permission_mode' => 'auto'])->assertOk();
+    $this->patchJson(route('assistant.permissions', $conversation), ['permission_mode' => 'everything'])->assertUnprocessable();
+    expect($conversation->refresh()->permission_mode)->toBe('auto');
+
+    $prompt = AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'permission', 'status' => AssistantEvent::PENDING, 'payload' => [
+        'request_id' => 'r-1', 'tool' => 'Bash', 'input' => ['command' => 'git status'],
+        'suggestions' => [['type' => 'addRules', 'rules' => [['toolName' => 'Bash', 'ruleContent' => 'git status:*']], 'behavior' => 'allow', 'destination' => 'localSettings'], ['type' => 'addDirectories', 'directories' => ['/tmp/x'], 'destination' => 'session'], ['type' => 'setMode', 'mode' => 'acceptEdits', 'destination' => 'session']],
+    ]]);
+
+    $this->postJson(route('assistant.answer', $prompt), ['answer' => 'allowed_session'])->assertOk();
+
+    expect(app(ClaudeCode::class)->command($conversation->refresh()))->toContain('Bash(git status:*)')->toContain('--add-dir')->toContain('/tmp/x')
+        ->not->toContain('acceptEdits');
+
+    // A new conversation starts in the mode chosen for it.
+    $this->postJson(route('assistant.store'), ['message' => 'y', 'permission_mode' => 'auto'])->assertOk();
+    expect(AssistantConversation::query()->latest('id')->first()->permission_mode)->toBe('auto');
 });

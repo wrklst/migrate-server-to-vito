@@ -177,12 +177,34 @@ class Runner
      */
     private function passAnswers(AssistantConversation $conversation): void
     {
+        $this->answerByItself($conversation);
+
         $answered = $conversation->events()->where('kind', 'permission')->where('answer_sent', false)
             ->whereIn('status', [AssistantEvent::ALLOWED, AssistantEvent::ALLOWED_SESSION, AssistantEvent::DENIED])->get();
 
         foreach ($answered as $prompt) {
             $this->send($this->client->answer($prompt));
             $prompt->update(['answer_sent' => true]);
+        }
+    }
+
+    /**
+     * In auto mode what is not risky is allowed without the user; what is risky waits for them, with the reason. The
+     * mode is read every time, so switching it on lets a waiting prompt through at once.
+     */
+    private function answerByItself(AssistantConversation $conversation): void
+    {
+        $mode = AssistantConversation::query()->whereKey($conversation->id)->value('permission_mode');
+        $waiting = $conversation->events()->where('kind', 'permission')->where('status', AssistantEvent::PENDING)->get();
+
+        foreach ($waiting as $prompt) {
+            $reason = Risk::reason((string) $prompt->payload['tool'], (array) ($prompt->payload['input'] ?? []));
+
+            if ($mode === AssistantConversation::AUTO && $reason === null) {
+                $prompt->update(['status' => AssistantEvent::ALLOWED, 'payload' => [...$prompt->payload, 'automatic' => true]]);
+            } elseif ($reason !== null && ! isset($prompt->payload['risk'])) {
+                $prompt->update(['payload' => [...$prompt->payload, 'risk' => $reason]]);
+            }
         }
     }
 

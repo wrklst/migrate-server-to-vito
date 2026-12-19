@@ -81,6 +81,14 @@
                           placeholder="{{ $conversation ? 'Reply' : 'What should Claude do' }}"
                           class="block max-h-64 w-full resize-none bg-transparent px-2 py-1.5 text-[15px] text-stone-900 placeholder:text-stone-400 focus:outline-none">{{ $prompt }}</textarea>
                 <div class="flex items-center gap-2 px-1 pt-1">
+                    {{-- How it asks: every time, or by itself for all but risky actions. --}}
+                    <label for="permission_mode" class="sr-only">Permissions</label>
+                    <select id="permission_mode" name="permission_mode" data-permissions @if ($conversation) data-url="{{ route('assistant.permissions', $conversation) }}" @endif
+                            title="Auto allows what is not risky by itself; deleting, DNS, pushing, deploying and the like are still asked for"
+                            class="h-8 rounded-lg border border-stone-900/12 bg-white pr-7 pl-2 text-sm text-stone-700 focus:outline-none">
+                        <option value="ask" @selected(($conversation?->permission_mode ?? 'ask') === 'ask')>Ask every time</option>
+                        <option value="auto" @selected($conversation?->permission_mode === 'auto')>Auto, ask before risky</option>
+                    </select>
                     @unless ($conversation)
                         <label for="model" class="sr-only">Model</label>
                         <select id="model" name="model" class="h-8 rounded-lg border border-stone-900/12 bg-white pr-7 pl-2 text-sm text-stone-700 focus:outline-none">

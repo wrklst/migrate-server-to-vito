@@ -92,7 +92,9 @@ class ClaudeCode implements AssistantClient
             ...($conversation->session_started ? ['--resume', $conversation->session_id] : ['--session-id', $conversation->session_id]),
             ...($model !== '' ? ['--model', $model] : []),
             // The read-only commands of the mode run without a prompt; "admin:status" and "admin:status --fresh" alike.
-            '--allowedTools', ...array_map(fn (string $command): string => "Bash({$command}:*)", Environment::readOnlyCommands()),
+            // So does what the user allowed for this conversation in an earlier turn.
+            '--allowedTools', ...array_map(fn (string $command): string => "Bash({$command}:*)", Environment::readOnlyCommands()), ...$this->allowedRules($conversation),
+            ...collect($conversation->allowed_rules ?? [])->where('type', 'addDirectories')->pluck('directories')->flatten()->flatMap(fn (string $directory): array => ['--add-dir', $directory])->all(),
             '--append-system-prompt', Environment::systemPrompt(),
         ];
     }
@@ -191,6 +193,18 @@ class ClaudeCode implements AssistantClient
         };
 
         return ['type' => 'control_response', 'response' => ['subtype' => 'success', 'request_id' => $prompt->payload['request_id'], 'response' => $response]];
+    }
+
+    /**
+     * The rules of earlier "for this conversation" answers, written the way --allowedTools takes them: "Bash(git status)".
+     *
+     * @return list<string>
+     */
+    private function allowedRules(AssistantConversation $conversation): array
+    {
+        return collect($conversation->allowed_rules ?? [])->where('type', 'addRules')->pluck('rules')->flatten(1)
+            ->map(fn (array $rule): string => isset($rule['ruleContent']) && $rule['ruleContent'] !== '' ? "{$rule['toolName']}({$rule['ruleContent']})" : (string) $rule['toolName'])
+            ->unique()->values()->all();
     }
 
     public function interrupt(): array

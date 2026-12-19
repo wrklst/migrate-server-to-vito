@@ -58,7 +58,7 @@
                     <p class="text-sm text-stone-900">
                         @switch($event->status)
                             @case('pending') {{ $clientName ?? 'The assistant' }} wants to use <span class="font-medium">{{ $p['tool'] }}</span> @break
-                            @case('allowed') Allowed once: {{ $p['tool'] }} @break
+                            @case('allowed') {{ ($p['automatic'] ?? false) ? 'Allowed automatically' : 'Allowed once' }}: {{ $p['tool'] }} @break
                             @case('allowed_session') Allowed for this conversation: {{ $p['tool'] }} @break
                             @case('denied') Declined: {{ $p['tool'] }} @break
                             @default No longer asked: {{ $p['tool'] }}
@@ -66,6 +66,9 @@
                     </p>
                 </div>
                 @if ($event->status === 'pending')
+                    @if ($p['risk'] ?? null)
+                        <p class="mt-2 text-sm text-amber-900">Asked even in auto mode: {{ $p['risk'] }}</p>
+                    @endif
                     @if ($p['description'])
                         <p class="mt-2 text-sm text-stone-600">{{ $p['description'] }}</p>
                     @endif

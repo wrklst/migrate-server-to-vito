@@ -37,11 +37,11 @@ class AssistantController extends Controller
     public function store(Request $request, Clients $clients): RedirectResponse|JsonResponse
     {
         $client = $clients->default();
-        $data = $request->validate(['message' => 'required|string|max:20000', 'model' => ['nullable', 'string', 'in:'.implode(',', array_keys($client->models()))]]);
+        $data = $request->validate(['message' => 'required|string|max:20000', 'model' => ['nullable', 'string', 'in:'.implode(',', array_keys($client->models()))], 'permission_mode' => 'nullable|in:ask,auto']);
         $text = trim((string) $data['message']);
         $conversation = $request->filled('conversation')
             ? AssistantConversation::query()->findOrFail($request->integer('conversation'))
-            : AssistantConversation::start($text, $client->key(), $data['model'] ?? null);
+            : AssistantConversation::start($text, $client->key(), $data['model'] ?? null, $data['permission_mode'] ?? AssistantConversation::ASK);
 
         $this->releaseIfStale($conversation);
 
@@ -87,6 +87,14 @@ class AssistantController extends Controller
 
         $event->update(['status' => $request->validate(['answer' => 'required|in:allowed,allowed_session,denied'])['answer']]);
 
+        // "For this conversation" holds for its next turns too, which start the program anew.
+        if ($event->status === AssistantEvent::ALLOWED_SESSION) {
+            $event->conversation->allowForConversation(array_values(array_filter(
+                $event->payload['suggestions'] ?? [],
+                fn (mixed $s): bool => is_array($s) && in_array($s['type'] ?? '', ['addRules', 'addDirectories'], true),
+            )));
+        }
+
         return response()->json(['html' => view('assistant.event', ['event' => $event, 'clientName' => $clients->for($event->conversation)->name()])->render()]);
     }
 
@@ -96,6 +104,16 @@ class AssistantController extends Controller
     public function changes(WorkingTree $tree): JsonResponse
     {
         return response()->json(['html' => view('assistant.changes', ['changes' => $tree->changes()])->render()]);
+    }
+
+    /**
+     * Ask every time, or by itself for all but risky actions. Takes effect at once, also for a prompt that waits.
+     */
+    public function permissions(Request $request, AssistantConversation $conversation): JsonResponse
+    {
+        $conversation->update(['permission_mode' => $request->validate(['permission_mode' => 'required|in:ask,auto'])['permission_mode']]);
+
+        return response()->json(['permission_mode' => $conversation->permission_mode]);
     }
 
     public function stop(AssistantConversation $conversation): JsonResponse

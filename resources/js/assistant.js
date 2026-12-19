@@ -225,7 +225,7 @@ if (root) {
         let ok = false;
 
         try {
-            const response = await fetch(composer.action, { method: 'POST', headers, body: JSON.stringify({ message, conversation, model }) });
+            const response = await fetch(composer.action, { method: 'POST', headers, body: JSON.stringify({ message, conversation, model, permission_mode: composer.querySelector('[data-permissions]')?.value }) });
             data = await response.json();
             ok = response.ok;
         } catch {
@@ -268,6 +268,14 @@ if (root) {
 
     textarea.addEventListener('input', grow);
     grow();
+
+    // Switching how it asks takes effect at once, also for a prompt that is waiting.
+    composer.querySelector('[data-permissions]')?.addEventListener('change', async (event) => {
+        if (event.target.dataset.url) {
+            await fetch(event.target.dataset.url, { method: 'PATCH', headers, body: JSON.stringify({ permission_mode: event.target.value }) });
+            poll();
+        }
+    });
 
     composer.querySelector('[data-stop]').addEventListener('click', async () => {
         await fetch(root.dataset.stopUrl, { method: 'POST', headers });

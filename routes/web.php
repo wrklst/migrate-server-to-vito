@@ -22,6 +22,7 @@ Route::get('/assistant/changes', [AssistantController::class, 'changes'])->name(
 Route::get('/assistant/{conversation}', [AssistantController::class, 'show'])->name('assistant.show');
 Route::get('/assistant/{conversation}/events', [AssistantController::class, 'events'])->name('assistant.events');
 Route::post('/assistant/{conversation}/stop', [AssistantController::class, 'stop'])->name('assistant.stop');
+Route::patch('/assistant/{conversation}/permissions', [AssistantController::class, 'permissions'])->name('assistant.permissions');
 Route::delete('/assistant/{conversation}', [AssistantController::class, 'destroy'])->name('assistant.destroy');
 Route::post('/assistant/prompts/{event}', [AssistantController::class, 'decide'])->name('assistant.answer');
 

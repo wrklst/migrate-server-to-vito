@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\AssistantController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\InventoryController;
 use App\Http\Controllers\InventoryPageController;
@@ -14,6 +15,14 @@ Route::post('/refresh', [DashboardController::class, 'refresh'])->name('dashboar
 Route::post('/mode', [DashboardController::class, 'mode'])->name('mode');
 
 Route::get('/inventory', InventoryPageController::class)->name('inventory');
+
+Route::get('/assistant', [AssistantController::class, 'index'])->name('assistant.index');
+Route::post('/assistant', [AssistantController::class, 'store'])->name('assistant.store');
+Route::get('/assistant/{conversation}', [AssistantController::class, 'show'])->name('assistant.show');
+Route::get('/assistant/{conversation}/events', [AssistantController::class, 'events'])->name('assistant.events');
+Route::post('/assistant/{conversation}/stop', [AssistantController::class, 'stop'])->name('assistant.stop');
+Route::delete('/assistant/{conversation}', [AssistantController::class, 'destroy'])->name('assistant.destroy');
+Route::post('/assistant/prompts/{event}', [AssistantController::class, 'decide'])->name('assistant.answer');
 
 Route::post('/inventory/sync', [InventoryController::class, 'sync'])->name('inventory.sync');
 Route::get('/inventory/sync', [InventoryController::class, 'show']);

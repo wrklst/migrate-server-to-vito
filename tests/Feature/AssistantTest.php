@@ -1,0 +1,251 @@
+<?php
+
+use App\Models\AssistantConversation;
+use App\Models\AssistantEvent;
+use App\Services\Assistant\AssistantClient;
+use App\Services\Assistant\ClaudeCode;
+use App\Services\Assistant\Clients;
+use App\Services\Assistant\Runner;
+
+beforeEach(function () {
+    chmod(base_path('tests/Fixtures/fake-claude.php'), 0755);
+    config(['assistant.clients.claude.binary' => base_path('tests/Fixtures/fake-claude.php')]);
+});
+
+/**
+ * A conversation with the user's message in it, as the page leaves it for the runner.
+ */
+function conversationAsking(string $message): AssistantConversation
+{
+    $conversation = AssistantConversation::start($message);
+    AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'user', 'payload' => ['text' => $message]]);
+    $conversation->update(['status' => AssistantConversation::RUNNING]);
+
+    return $conversation;
+}
+
+test('a message starts a conversation and a turn in the background', function () {
+    $this->postJson(route('assistant.store'), ['message' => "Check the backups\nof all sites"])
+        ->assertOk()->assertJsonPath('url', route('assistant.show', 1));
+
+    $conversation = AssistantConversation::query()->sole();
+
+    expect($conversation)->title->toBe('Check the backups of all sites')->status->toBe(AssistantConversation::RUNNING)
+        ->and($conversation->events()->sole())->kind->toBe('user')->payload->toBe(['text' => "Check the backups\nof all sites"]);
+
+    // While Claude works on it, the next message waits.
+    $this->postJson(route('assistant.store'), ['message' => 'And the certificates', 'conversation' => $conversation->id])
+        ->assertStatus(409)->assertJsonPath('error', 'Claude is still working on the last message.');
+});
+
+test('a turn writes down the tool calls, their output and the answer, and continues the same session', function () {
+    $conversation = conversationAsking('plain');
+
+    app(Runner::class)->run($conversation);
+    $conversation->refresh();
+
+    expect($conversation)->status->toBe(AssistantConversation::IDLE)->session_started->toBeTrue()->cost_usd->toBe(0.25)
+        ->and($conversation->events()->pluck('kind')->all())->toBe(['user', 'tool_use', 'tool_result', 'text', 'result'])
+        ->and($conversation->events()->where('kind', 'tool_result')->sole()->payload['content'])->toContain('"mode": "admin"')
+        ->and($conversation->events()->where('kind', 'text')->sole()->payload['text'])->toBe("Session {$conversation->session_id}. **Nothing** needs attention.");
+
+    // The next turn resumes the session instead of starting a new one.
+    expect(app(ClaudeCode::class)->command($conversation))->toContain('--resume')->not->toContain('--session-id')->toContain('--permission-prompt-tool');
+
+    $html = $this->getJson(route('assistant.events', $conversation).'?after=0')->assertOk()
+        ->assertJsonPath('status', 'idle')->assertJsonCount(5, 'events')->collect('events')->pluck('html')->implode('');
+
+    expect($html)->toContain('<strong>Nothing</strong>')->toContain('php artisan admin:status');
+});
+
+test('an answer given in the browser is handed to claude code, for this conversation only', function () {
+    $conversation = conversationAsking('ask');
+
+    // The answer the user gives to the prompt "pre-1" while the turn runs.
+    AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'permission', 'status' => AssistantEvent::ALLOWED_SESSION, 'payload' => [
+        'request_id' => 'pre-1', 'tool' => 'Bash', 'input' => ['command' => 'php artisan admin:status'],
+        'suggestions' => [['type' => 'addRules', 'rules' => [['toolName' => 'Bash', 'ruleContent' => 'php artisan admin:status']], 'behavior' => 'allow', 'destination' => 'localSettings'], ['type' => 'setMode', 'mode' => 'acceptEdits', 'destination' => 'session']],
+    ]]);
+
+    app(Runner::class)->run($conversation);
+
+    $output = $conversation->events()->where('kind', 'tool_result')->sole()->payload['content'];
+
+    // Allowed with the suggested rule, kept for the session and not written into the project's settings; a change of
+    // the permission mode is not taken over.
+    expect($output)->toContain('"behavior":"allow"')->toContain('"destination":"session"')->toContain('"ruleContent":"php artisan admin:status"')
+        ->not->toContain('localSettings')->not->toContain('acceptEdits');
+});
+
+test('a prompt claude code withdraws is no longer offered, and nothing pending outlives the turn', function () {
+    $conversation = conversationAsking('cancel');
+
+    app(Runner::class)->run($conversation);
+
+    expect($conversation->events()->where('kind', 'permission')->sole())->status->toBe(AssistantEvent::CANCELLED)
+        ->payload->toMatchArray(['tool' => 'Bash', 'description' => 'Show the status', 'tool_use_id' => 'tool-1']);
+});
+
+test('stop interrupts the turn and denies what is still asked', function () {
+    $conversation = conversationAsking('wait');
+    $conversation->update(['stop_requested' => true]);
+
+    app(Runner::class)->run($conversation);
+
+    expect($conversation->events()->where('kind', 'result')->sole()->payload)->toMatchArray(['interrupted' => true, 'is_error' => false])
+        ->and($conversation->refresh())->status->toBe(AssistantConversation::IDLE)->stop_requested->toBeFalse();
+});
+
+test('the user answers a prompt in the browser, once', function () {
+    $conversation = AssistantConversation::start('x');
+    $prompt = AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'permission', 'status' => AssistantEvent::PENDING, 'payload' => [
+        'request_id' => 'r-1', 'tool' => 'Bash', 'input' => ['command' => 'rm -rf /home/old'], 'description' => 'Remove the old site', 'blocked_path' => null, 'suggestions' => [],
+    ]]);
+
+    $this->get(route('assistant.show', $conversation))->assertOk()
+        ->assertSee('Claude Code')->assertSee('wants to use')->assertSee('rm -rf /home/old')->assertSee('Allow')->assertSee('Decline')
+        // Without a rule to keep, there is nothing to allow for the whole conversation.
+        ->assertDontSee('Allow for this conversation');
+
+    $this->postJson(route('assistant.answer', $prompt), ['answer' => 'denied'])->assertOk()->assertSee('Declined: Bash');
+    $this->postJson(route('assistant.answer', $prompt), ['answer' => 'allowed'])->assertStatus(409);
+
+    expect(app(ClaudeCode::class)->answer($prompt->refresh())['response']['response'])->toMatchArray(['behavior' => 'deny']);
+});
+
+test('a runner that died leaves the conversation free again', function () {
+    $conversation = conversationAsking('plain');
+    $conversation->update(['pid' => 999999, 'heartbeat_at' => now()->subMinutes(5)]);
+
+    $this->getJson(route('assistant.events', $conversation))->assertOk()->assertJsonPath('status', 'idle');
+
+    expect($conversation->events()->where('kind', 'error')->sole()->payload['message'])->toContain('stopped without finishing');
+});
+
+test('the dashboard hands a task to the assistant, and the assistant page opens the recent conversation', function () {
+    $this->get(route('assistant.index', ['prompt' => 'Deploy support.example.com']))->assertOk()
+        ->assertSee('Deploy support.example.com</textarea>', false);
+
+    $conversation = AssistantConversation::start('Earlier');
+
+    $this->get(route('assistant.index'))->assertRedirect(route('assistant.show', $conversation));
+    $this->get(route('assistant.index', ['new' => 1]))->assertOk()->assertSee('What should Claude do');
+});
+
+test('without claude code on the machine the page says so', function () {
+    $this->app->instance(ClaudeCode::class, new class extends ClaudeCode
+    {
+        public function binary(): string
+        {
+            throw new RuntimeException('not found');
+        }
+    });
+
+    $this->get(route('assistant.index', ['new' => 1]))->assertOk()->assertSee('Claude Code was not found on this machine');
+});
+
+test('the page says which client, version and model answer, and a new conversation can choose its model', function () {
+    $this->get(route('assistant.index', ['new' => 1]))->assertOk()
+        ->assertSee('Claude Code')->assertSee('model chosen by Claude Code')
+        ->assertSee('<option value="sonnet">Sonnet</option>', false);
+
+    $this->postJson(route('assistant.store'), ['message' => 'plain', 'model' => 'sonnet'])->assertOk();
+    $this->postJson(route('assistant.store'), ['message' => 'plain', 'model' => 'gpt-9'])->assertUnprocessable();
+
+    $conversation = AssistantConversation::query()->sole();
+
+    expect($conversation)->client->toBe('claude')->requested_model->toBe('sonnet')
+        ->and(app(ClaudeCode::class)->command($conversation))->toContain('--model')->toContain('sonnet');
+
+    app(Runner::class)->run($conversation);
+
+    // The model the program says it uses is what the page shows from then on.
+    expect($conversation->refresh()->model)->toBe('claude-sonnet-test');
+    $this->get(route('assistant.show', $conversation))->assertSee('claude-sonnet-test');
+    $this->getJson(route('assistant.events', $conversation))->assertJsonPath('model', 'claude-sonnet-test');
+});
+
+test('another command line client runs through the same interface', function () {
+    config(['assistant.clients.echo' => ['class' => EchoClient::class], 'assistant.client' => 'echo']);
+
+    $this->postJson(route('assistant.store'), ['message' => 'hello'])->assertOk();
+    $conversation = AssistantConversation::query()->sole();
+
+    expect($conversation->client)->toBe('echo');
+
+    app(Runner::class)->run($conversation);
+
+    expect($conversation->events()->pluck('kind')->all())->toBe(['user', 'text', 'result'])
+        ->and($conversation->events()->where('kind', 'text')->sole()->payload['text'])->toBe('echo: hello')
+        ->and($conversation->refresh()->model)->toBe('echo-1');
+
+    $this->get(route('assistant.show', $conversation))->assertSee('Echo 1.0')->assertSee('echo-1');
+    expect(fn () => app(Clients::class)->get('nope'))->toThrow(InvalidArgumentException::class, 'No assistant client "nope"');
+});
+
+/**
+ * The smallest client: a program that answers every line with the line itself. It shows what another client, like
+ * Codex, has to provide.
+ */
+class EchoClient implements AssistantClient
+{
+    public function key(): string
+    {
+        return 'echo';
+    }
+
+    public function name(): string
+    {
+        return 'Echo';
+    }
+
+    public function available(): bool
+    {
+        return true;
+    }
+
+    public function version(): ?string
+    {
+        return '1.0';
+    }
+
+    public function models(): array
+    {
+        return ['' => 'Default'];
+    }
+
+    public function command(AssistantConversation $conversation): array
+    {
+        return [PHP_BINARY, '-r', '$l = json_decode(fgets(STDIN), true); echo json_encode(["model" => "echo-1"]), "\n", json_encode(["say" => "echo: ".$l["text"]]), "\n", json_encode(["done" => true]), "\n";'];
+    }
+
+    public function environment(): array
+    {
+        return [];
+    }
+
+    public function lines(AssistantConversation $conversation, string $message): array
+    {
+        return [['text' => $message]];
+    }
+
+    public function read(array $line): array
+    {
+        return match (true) {
+            isset($line['model']) => [['model' => $line['model']]],
+            isset($line['say']) => [['text' => $line['say']]],
+            isset($line['done']) => [['result' => ['subtype' => 'success', 'is_error' => false, 'duration_ms' => 1, 'cost_usd' => 0]]],
+            default => [],
+        };
+    }
+
+    public function answer(AssistantEvent $prompt): array
+    {
+        return [];
+    }
+
+    public function interrupt(): array
+    {
+        return [];
+    }
+}

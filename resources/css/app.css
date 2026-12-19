@@ -7,3 +7,80 @@
     --font-sans: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
         'Segoe UI Symbol', 'Noto Color Emoji';
 }
+
+/* Claude's answers are Markdown. */
+.assistant-prose {
+    line-height: 1.6;
+}
+.assistant-prose > * + * {
+    margin-top: 0.75rem;
+}
+.assistant-prose h1,
+.assistant-prose h2,
+.assistant-prose h3 {
+    font-weight: 500;
+    color: var(--color-stone-900);
+    margin-top: 1.25rem;
+}
+.assistant-prose h1 {
+    font-size: 1.125rem;
+}
+.assistant-prose h2,
+.assistant-prose h3 {
+    font-size: 1rem;
+}
+.assistant-prose ul {
+    list-style: disc;
+    padding-left: 1.25rem;
+}
+.assistant-prose ol {
+    list-style: decimal;
+    padding-left: 1.25rem;
+}
+.assistant-prose li + li {
+    margin-top: 0.25rem;
+}
+.assistant-prose strong {
+    font-weight: 500;
+    color: var(--color-stone-900);
+}
+.assistant-prose a {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.assistant-prose :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    background: color-mix(in oklab, var(--color-stone-900) 5%, transparent);
+    border-radius: 4px;
+    padding: 0.0625rem 0.3125rem;
+}
+.assistant-prose pre {
+    font-family: var(--font-mono);
+    font-size: 0.8125rem;
+    background: color-mix(in oklab, var(--color-stone-900) 4%, transparent);
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    overflow-x: auto;
+}
+.assistant-prose table {
+    width: 100%;
+    font-size: 0.875rem;
+    border-collapse: collapse;
+}
+.assistant-prose th {
+    text-align: left;
+    font-weight: 500;
+    color: var(--color-stone-500);
+}
+.assistant-prose th,
+.assistant-prose td {
+    border-bottom: 1px solid color-mix(in oklab, var(--color-stone-900) 8%, transparent);
+    padding: 0.375rem 0.75rem 0.375rem 0;
+    vertical-align: top;
+}
+.assistant-prose blockquote {
+    border-left: 2px solid color-mix(in oklab, var(--color-stone-900) 12%, transparent);
+    padding-left: 0.75rem;
+    color: var(--color-stone-600);
+}

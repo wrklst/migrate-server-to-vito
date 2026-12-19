@@ -122,8 +122,8 @@
         <div class="max-w-3xl">
             <h2 id="tasks-heading" class="text-base font-medium">Ask the assistant</h2>
             <p class="mt-1 text-sm text-stone-600">
-                Open Claude in this project and say what you want in your own words. It works through Vito and on the servers,
-                and stops to ask before it changes DNS or deletes anything.
+                Say what you want in your own words, in the <a href="{{ route('assistant.index') }}" class="underline underline-offset-2">assistant</a>
+                or in Claude Code in this project. It works through Vito and on the servers, and stops to ask before it changes DNS or deletes anything.
             </p>
         </div>
 
@@ -134,7 +134,7 @@
                     <p class="mt-1 text-sm text-stone-600">{{ $task['summary'] }}</p>
                     <div class="mt-4 flex items-center gap-2 rounded-lg bg-stone-100 py-1.5 pr-1.5 pl-3">
                         <code class="min-w-0 flex-1 truncate font-mono text-xs text-stone-800">{{ $task['prompt'] }}</code>
-                        <button type="button" data-copy class="shrink-0 rounded-md px-2 py-1 text-xs text-stone-600 transition-colors hover:bg-white hover:text-stone-900">Copy</button>
+                        <a href="{{ route('assistant.index', ['prompt' => $task['prompt']]) }}" class="shrink-0 rounded-md bg-white px-2 py-1 text-xs font-medium text-stone-800 ring-1 ring-stone-900/8 transition-colors hover:bg-stone-50">Ask</a>
                     </div>
                     <p class="mt-3 font-mono text-xs text-stone-500">{{ $task['uses'] }}@if ($task['asks']) · asks {{ $task['asks'] }}@endif</p>
                 </li>

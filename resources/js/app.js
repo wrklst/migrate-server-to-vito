@@ -1,3 +1,5 @@
+import './assistant';
+
 // Copy the command next to a "Copy" button to the clipboard.
 document.addEventListener('click', async (event) => {
     const copy = event.target.closest('[data-copy]');
@@ -18,11 +20,13 @@ document.addEventListener('click', async (event) => {
         setExpanded(toggle, toggle.getAttribute('aria-expanded') !== 'true');
     }
 
-    // The "…" menu opens by itself (it is a <details>) and closes on any click outside it.
-    document.querySelectorAll('details[data-menu][open]').forEach((menu) => {
-        if (!menu.contains(event.target)) {
-            menu.open = false;
-        }
+    // The "…" menu opens on its button and closes on any click outside it.
+    document.querySelectorAll('[data-menu]').forEach((menu) => {
+        const button = menu.querySelector('[data-menu-button]');
+        const open = button.contains(event.target) ? button.getAttribute('aria-expanded') !== 'true' : menu.contains(event.target);
+
+        button.setAttribute('aria-expanded', String(open));
+        menu.querySelector('[data-menu-panel]').hidden = !open;
     });
 });
 
@@ -31,8 +35,9 @@ document.addEventListener('keydown', (event) => {
         return;
     }
 
-    document.querySelectorAll('details[data-menu][open]').forEach((menu) => {
-        menu.open = false;
-        menu.querySelector('summary').focus();
+    document.querySelectorAll('[data-menu-button][aria-expanded="true"]').forEach((button) => {
+        button.setAttribute('aria-expanded', 'false');
+        button.closest('[data-menu]').querySelector('[data-menu-panel]').hidden = true;
+        button.focus();
     });
 });

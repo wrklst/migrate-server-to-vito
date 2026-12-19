@@ -70,6 +70,10 @@ counts, so use the `admin:*` commands, which ask Vito, and not `migrator:invento
 | `php artisan admin:worker <domain> [--add=] [--processes=1] [--name=]` | Workers (Supervisor) of the site; `--add` adds one as the user of the site. |
 | `php artisan admin:mode [admin\|migration]` | Show or switch the mode. |
 
+The **Assistant** page of the web interface runs this same agent (Claude Code, through
+`App\Services\Assistant\ClaudeCode` behind `AssistantClient`) in the browser; its permission prompts are answered
+there. When you run there, the user sees your tool calls; keep text short. See `docs/assistant.md`.
+
 What is not a command is done with the Vito API (`App\Services\Clients\VitoClient`, see `VitoAdmin::locate()` for
 the IDs) or over SSH: `ssh vito@<ip>`, sudo works, commands of a site run as its user (`sudo -u <user>`).
 

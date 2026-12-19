@@ -34,6 +34,10 @@ an AI assistant can be asked to do: move a site, create one, take a staging site
 workers, find out why a site fails. The assistant works through `php artisan admin:*` and the Vito API, and asks
 before anything that changes DNS or deletes. The migration stays in the "…" menu.
 
+The **Assistant** page runs the local Claude Code in the browser, with your login, like Herd Studio does: you see
+which version and model answer, every tool call and its output, and you answer its permission prompts there. Other
+command line agents like Codex can be added behind the same interface. See [The assistant in the browser](docs/assistant.md).
+
 ## How it is meant to be used
 
 Two things make this tool pleasant, and it was built around both.
@@ -83,6 +87,7 @@ data is loaded.
 - [What is carried over](docs/setup.md): the setup audit and what happens to each kind of setup
 - [Commands](docs/commands.md): the `migrator:*` commands
 - [Working with an AI assistant](docs/ai-assistant.md)
+- [The assistant in the browser](docs/assistant.md): Claude Code in the web interface
 - [Safety](docs/safety.md): what can go wrong and what guards against it
 - [Limitations](docs/limitations.md)
 

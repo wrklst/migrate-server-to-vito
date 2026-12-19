@@ -1,10 +1,10 @@
-@props(['title' => null])
+@props(['title' => null, 'wide' => false])
 
 @php
     $mode = \App\Enums\Mode::current();
     $main = $mode === \App\Enums\Mode::Admin
-        ? ['dashboard' => 'Dashboard', 'settings.edit' => 'Settings']
-        : ['inventory' => 'Inventory', 'setup.index' => 'Setup', 'plan.show' => 'Plan', 'settings.edit' => 'Settings'];
+        ? ['dashboard' => 'Dashboard', 'assistant.*' => 'Assistant', 'settings.edit' => 'Settings']
+        : ['inventory' => 'Inventory', 'setup.index' => 'Setup', 'plan.show' => 'Plan', 'assistant.*' => 'Assistant', 'settings.edit' => 'Settings'];
     $more = $mode === \App\Enums\Mode::Admin
         ? ['inventory' => 'Inventory', 'setup.index' => 'Setup', 'plan.show' => 'Plan']
         : ['dashboard' => 'Dashboard'];
@@ -33,14 +33,14 @@
 
                 <nav class="flex items-center gap-1" aria-label="Main">
                     @foreach ($main as $route => $label)
-                        <a href="{{ route($route) }}" @if (request()->routeIs($route)) aria-current="page" @endif class="{{ $link }}">{{ $label }}</a>
+                        <a href="{{ route(str_replace('*', 'index', $route)) }}" @if (request()->routeIs($route)) aria-current="page" @endif class="{{ $link }}">{{ $label }}</a>
                     @endforeach
 
-                    <details class="relative" data-menu>
-                        <summary aria-label="More" @class([$link, 'list-none px-2.5 [&::-webkit-details-marker]:hidden cursor-pointer', 'bg-stone-100 text-stone-900' => collect($more)->keys()->contains(fn ($r) => request()->routeIs($r))])>
+                    <div class="relative" data-menu>
+                        <button type="button" data-menu-button aria-expanded="false" aria-haspopup="true" aria-label="More" @class([$link, 'px-2.5', 'bg-stone-100 text-stone-900' => collect($more)->keys()->contains(fn ($r) => request()->routeIs($r))])>
                             <svg class="size-4" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></svg>
-                        </summary>
-                        <div class="absolute left-0 top-full mt-2 w-60 rounded-xl border border-stone-900/8 bg-white p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
+                        </button>
+                        <div hidden data-menu-panel class="absolute left-0 top-full mt-2 w-60 rounded-xl border border-stone-900/8 bg-white p-1.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
                             <p class="px-2.5 pt-1.5 pb-1 text-xs text-stone-500">{{ $mode === \App\Enums\Mode::Admin ? 'Migration' : 'Admin' }}</p>
                             @foreach ($more as $route => $label)
                                 <a href="{{ route($route) }}" @if (request()->routeIs($route)) aria-current="page" @endif class="block rounded-lg px-2.5 py-1.5 text-sm text-stone-700 transition-colors hover:bg-stone-100 aria-[current=page]:font-medium aria-[current=page]:text-stone-900">{{ $label }}</a>
@@ -52,7 +52,7 @@
                                 <button class="block w-full rounded-lg px-2.5 py-1.5 text-left text-sm text-stone-700 transition-colors hover:bg-stone-100">Switch to {{ strtolower($other->label()) }} mode</button>
                             </form>
                         </div>
-                    </details>
+                    </div>
                 </nav>
 
                 <span class="ml-auto hidden font-mono text-xs text-stone-500 md:inline">{{ request()->getHost() }}</span>
@@ -72,7 +72,7 @@
             </div>
         @endif
 
-        <main class="mx-auto max-w-7xl px-6 py-8 lg:px-8">
+        <main @class(["mx-auto px-6 lg:px-8", "max-w-7xl py-8" => ! $wide, "max-w-[1440px] pt-6 pb-0" => $wide])>
             @foreach (['success' => 'border-emerald-200 bg-emerald-50 text-emerald-900', 'error' => 'border-red-200 bg-red-50 text-red-900'] as $type => $classes)
                 @if (session($type))
                     <div role="{{ $type === 'error' ? 'alert' : 'status' }}" class="mb-6 rounded-xl border px-4 py-3 text-sm whitespace-pre-line {{ $classes }}">{{ session($type) }}</div>

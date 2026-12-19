@@ -1,0 +1,200 @@
+// The conversation with the local Claude Code: the page asks for what happened every second while Claude works,
+// puts each tool's output into its tool call, and passes the answers to permission prompts and new messages on.
+
+const root = document.querySelector('[data-assistant]');
+
+if (root) {
+    const transcript = root.querySelector('[data-transcript]');
+    const composer = document.querySelector('[data-composer]');
+    const textarea = composer.querySelector('textarea');
+    const csrf = composer.querySelector('input[name="_token"]').value;
+    let last = Number(root.dataset.last || 0);
+    let status = root.dataset.status;
+    let timer = null;
+
+    const headers = { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf };
+
+    const fragment = (html) => {
+        const template = document.createElement('template');
+        template.innerHTML = html.trim();
+
+        return template.content.firstElementChild;
+    };
+
+    // A tool's result belongs into its call: it shows when the call is opened, and colours its dot.
+    const attachResults = () => {
+        transcript.querySelectorAll('[data-kind="tool_result"]').forEach((result) => {
+            const call = transcript.querySelector(`[data-tool="${result.dataset.toolUse}"]`);
+
+            if (!call) {
+                return;
+            }
+
+            const output = result.querySelector('[data-result]');
+            call.querySelector('[data-tool-output]').replaceChildren(output);
+            call.querySelector('[data-tool-dot]').className = `size-1.5 shrink-0 rounded-full ${output.dataset.error === '1' ? 'bg-red-500' : 'bg-emerald-500'}`;
+            result.remove();
+        });
+    };
+
+    const nearBottom = () => window.innerHeight + window.scrollY > document.body.scrollHeight - 160;
+
+    const setStatus = (next, cost) => {
+        status = next;
+        const running = status === 'running';
+
+        root.querySelector('[data-status-dot]').className = `size-2 rounded-full ${running ? 'bg-amber-500' : 'bg-emerald-500'}`;
+        root.querySelector('[data-status-text]').textContent = running ? 'Working' : 'Ready';
+        root.querySelector('[data-working]').classList.toggle('hidden', !running);
+        composer.querySelector('[data-stop]').classList.toggle('hidden', !running);
+        composer.querySelector('[data-send]').classList.toggle('ml-auto', !running);
+
+        if (cost !== undefined && root.querySelector('[data-cost]')) {
+            root.querySelector('[data-cost]').textContent = `$${Number(cost).toFixed(2)}`;
+        }
+    };
+
+    const poll = async () => {
+        clearTimeout(timer);
+
+        if (!root.dataset.eventsUrl) {
+            return;
+        }
+
+        try {
+            const response = await fetch(`${root.dataset.eventsUrl}?after=${last}`, { headers });
+            const data = await response.json();
+            const follow = nearBottom();
+
+            transcript.querySelector(':scope > .max-w-xl')?.remove();
+
+            for (const event of data.events) {
+                const existing = document.getElementById(`event-${event.id}`);
+
+                if (existing) {
+                    // Only permission prompts change once they are on the page.
+                    if (event.kind === 'permission' && existing.outerHTML !== event.html) {
+                        existing.replaceWith(fragment(event.html));
+                    }
+                } else {
+                    transcript.append(fragment(event.html));
+                }
+
+                last = Math.max(last, event.id);
+            }
+
+            attachResults();
+            setStatus(data.status, data.cost);
+
+            if (data.model && root.querySelector('[data-model]')) {
+                root.querySelector('[data-model]').textContent = data.model;
+            }
+
+            if (follow && data.events.length) {
+                window.scrollTo({ top: document.body.scrollHeight });
+            }
+        } catch {
+            // The next look tries again.
+        }
+
+        timer = setTimeout(poll, status === 'running' ? 1000 : 8000);
+    };
+
+    // Answers to permission prompts, and opening a tool call.
+    transcript.addEventListener('click', async (event) => {
+        const toggle = event.target.closest('[data-tool-toggle]');
+
+        if (toggle) {
+            const open = toggle.getAttribute('aria-expanded') !== 'true';
+            toggle.setAttribute('aria-expanded', String(open));
+            toggle.parentElement.querySelector('[data-tool-body]').hidden = !open;
+            toggle.querySelector('[data-tool-chevron]').classList.toggle('rotate-90', open);
+
+            return;
+        }
+
+        const button = event.target.closest('[data-answer]');
+
+        if (!button) {
+            return;
+        }
+
+        button.closest('[data-event]').querySelectorAll('button').forEach((b) => (b.disabled = true));
+
+        const response = await fetch(button.dataset.url, { method: 'POST', headers, body: JSON.stringify({ answer: button.dataset.answer }) });
+
+        if (response.ok) {
+            button.closest('[data-event]').replaceWith(fragment((await response.json()).html));
+        }
+
+        poll();
+    });
+
+    const send = async () => {
+        const message = textarea.value.trim();
+
+        if (!message || status === 'running') {
+            return;
+        }
+
+        const conversation = composer.querySelector('input[name="conversation"]')?.value;
+        const model = composer.querySelector('select[name="model"]')?.value;
+        textarea.disabled = true;
+
+        const response = await fetch(composer.action, { method: 'POST', headers, body: JSON.stringify({ message, conversation, model }) });
+        const data = await response.json();
+        textarea.disabled = false;
+
+        if (!response.ok) {
+            alert(data.error || data.message || 'The message could not be sent.');
+
+            return;
+        }
+
+        // A new conversation gets its own page.
+        if (!conversation) {
+            window.location = data.url;
+
+            return;
+        }
+
+        textarea.value = '';
+        setStatus('running');
+        poll().then(() => window.scrollTo({ top: document.body.scrollHeight }));
+    };
+
+    composer.addEventListener('submit', (event) => {
+        event.preventDefault();
+        send();
+    });
+
+    textarea.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            send();
+        }
+    });
+
+    // The box grows with what is typed into it.
+    const grow = () => {
+        textarea.style.height = 'auto';
+        textarea.style.height = `${Math.min(textarea.scrollHeight, 256)}px`;
+    };
+    textarea.addEventListener('input', grow);
+    grow();
+
+    composer.querySelector('[data-stop]').addEventListener('click', async () => {
+        await fetch(root.dataset.stopUrl, { method: 'POST', headers });
+        poll();
+    });
+
+    attachResults();
+    window.scrollTo({ top: document.body.scrollHeight });
+
+    if (textarea.value) {
+        textarea.focus();
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }
+
+    poll();
+}

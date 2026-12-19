@@ -70,10 +70,6 @@
                 @endforelse
             </div>
 
-            <div data-working @class(['mx-auto mb-3 flex w-full max-w-3xl items-center gap-2 text-sm text-stone-500', 'hidden' => ! $conversation?->isRunning()])>
-                <span class="size-1.5 animate-pulse rounded-full bg-amber-500"></span>
-                <span>Working</span>
-            </div>
 
             <form method="POST" action="{{ route('assistant.store') }}" data-composer class="sticky bottom-4 mx-auto w-full max-w-3xl rounded-2xl border border-stone-900/12 bg-white p-2 shadow-[0_8px_24px_rgba(0,0,0,0.06)]">
                 @csrf
@@ -93,7 +89,11 @@
                             @endforeach
                         </select>
                     @endunless
-                    <span class="font-mono text-xs text-stone-400"><kbd class="rounded border border-stone-900/12 px-1">↵</kbd> to send · <kbd class="rounded border border-stone-900/12 px-1">⇧</kbd> <kbd class="rounded border border-stone-900/12 px-1">↵</kbd> new line</span>
+                    {{-- In the box itself, which stays in sight at the bottom while the conversation scrolls. --}}
+                    <span data-working @class(['flex items-center gap-2 text-sm text-stone-600', 'hidden' => ! $conversation?->isRunning()])>
+                        <span class="size-1.5 animate-pulse rounded-full bg-amber-500"></span>Working
+                    </span>
+                    <span data-hint @class(['font-mono text-xs text-stone-400', 'hidden' => $conversation?->isRunning()])><kbd class="rounded border border-stone-900/12 px-1">↵</kbd> to send · <kbd class="rounded border border-stone-900/12 px-1">⇧</kbd> <kbd class="rounded border border-stone-900/12 px-1">↵</kbd> new line</span>
                     <button type="button" data-stop @class(['ml-auto rounded-lg border border-stone-900/12 px-3 py-1.5 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50', 'hidden' => ! $conversation?->isRunning()])>Stop</button>
                     <button type="submit" data-send @disabled(! $available) @class(['rounded-lg bg-stone-900 px-3 py-1.5 text-sm font-medium text-white transition-[background-color,transform] duration-150 hover:bg-stone-700 active:scale-[0.98] disabled:opacity-40', 'ml-auto' => ! $conversation?->isRunning()])>Send</button>
                 </div>

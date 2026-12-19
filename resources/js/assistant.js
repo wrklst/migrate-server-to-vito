@@ -93,7 +93,8 @@ if (root) {
 
         root.querySelector('[data-status-dot]').className = `size-2 rounded-full ${running ? 'bg-amber-500' : 'bg-emerald-500'}`;
         root.querySelector('[data-status-text]').textContent = running ? 'Working' : 'Ready';
-        root.querySelector('[data-working]').classList.toggle('hidden', !running);
+        composer.querySelector('[data-working]').classList.toggle('hidden', !running);
+        composer.querySelector('[data-hint]').classList.toggle('hidden', running);
         composer.querySelector('[data-stop]').classList.toggle('hidden', !running);
         composer.querySelector('[data-send]').classList.toggle('ml-auto', !running);
 

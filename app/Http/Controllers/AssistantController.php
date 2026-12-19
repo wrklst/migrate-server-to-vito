@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AssistantConversation;
 use App\Models\AssistantEvent;
 use App\Services\Assistant\Clients;
+use App\Services\Assistant\WorkingTree;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -87,6 +88,14 @@ class AssistantController extends Controller
         $event->update(['status' => $request->validate(['answer' => 'required|in:allowed,allowed_session,denied'])['answer']]);
 
         return response()->json(['html' => view('assistant.event', ['event' => $event, 'clientName' => $clients->for($event->conversation)->name()])->render()]);
+    }
+
+    /**
+     * The changes in the project's repository that are not committed yet.
+     */
+    public function changes(WorkingTree $tree): JsonResponse
+    {
+        return response()->json(['html' => view('assistant.changes', ['changes' => $tree->changes()])->render()]);
     }
 
     public function stop(AssistantConversation $conversation): JsonResponse

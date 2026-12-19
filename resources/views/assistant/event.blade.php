@@ -9,6 +9,8 @@
         return is_string($value) ? $value : json_encode($input, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     };
     $markdown = fn (string $text): string => Str::markdown($text, ['html_input' => 'escape', 'allow_unsafe_links' => false]);
+    // Tools that change files show their change as a diff instead of their raw input.
+    $changesFile = fn (string $tool): bool => in_array($tool, ['Edit', 'MultiEdit', 'Write'], true);
 @endphp
 
 <div id="event-{{ $event->id }}" data-event="{{ $event->id }}" data-kind="{{ $event->kind }}" @if (isset($p['tool_use_id'])) data-tool-use="{{ $p['tool_use_id'] }}" @endif>
@@ -30,7 +32,11 @@
                     <svg class="ml-auto size-4 shrink-0 text-stone-400 transition-transform" data-tool-chevron viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
                 </button>
                 <div hidden data-tool-body class="border-t border-stone-900/6 px-3 py-2.5">
-                    <pre class="max-h-60 overflow-auto font-mono text-xs whitespace-pre-wrap text-stone-700">{{ json_encode($p['input'] ?? [], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) }}</pre>
+                    @if ($changesFile($p['name']))
+                        @include('assistant.diff', ['input' => $p['input'] ?? []])
+                    @else
+                        <pre class="max-h-60 overflow-auto font-mono text-xs whitespace-pre-wrap text-stone-700">{{ json_encode($p['input'] ?? [], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) }}</pre>
+                    @endif
                     <div data-tool-output></div>
                 </div>
             </div>
@@ -63,7 +69,11 @@
                     @if ($p['description'])
                         <p class="mt-2 text-sm text-stone-600">{{ $p['description'] }}</p>
                     @endif
-                    <pre class="mt-2 max-h-60 overflow-auto rounded-lg bg-white px-3 py-2 font-mono text-xs whitespace-pre-wrap text-stone-800 ring-1 ring-stone-900/8">{{ $summary($p['tool'], $p['input'] ?? []) }}</pre>
+                    @if ($changesFile($p['tool']))
+                        <div class="mt-2">@include('assistant.diff', ['input' => $p['input'] ?? []])</div>
+                    @else
+                        <pre class="mt-2 max-h-60 overflow-auto rounded-lg bg-white px-3 py-2 font-mono text-xs whitespace-pre-wrap text-stone-800 ring-1 ring-stone-900/8">{{ $summary($p['tool'], $p['input'] ?? []) }}</pre>
+                    @endif
                     @if ($p['blocked_path'])
                         <p class="mt-2 font-mono text-xs text-stone-500">Outside the project: {{ $p['blocked_path'] }}</p>
                     @endif

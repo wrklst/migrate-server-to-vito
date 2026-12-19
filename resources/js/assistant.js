@@ -45,7 +45,49 @@ if (root) {
 
     const nearBottom = () => window.innerHeight + window.scrollY > document.body.scrollHeight - 160;
 
+    // The uncommitted changes of the repository, next to the conversation: on load and after every turn.
+    const changesSlot = document.querySelector('[data-changes-slot]');
+
+    const loadChanges = async () => {
+        if (!changesSlot) {
+            return;
+        }
+
+        try {
+            const response = await fetch(changesSlot.dataset.url, { headers });
+            changesSlot.innerHTML = (await response.json()).html;
+        } catch {
+            // Shown again on the next turn.
+        }
+    };
+
+    const dialog = document.querySelector('[data-diff-dialog]');
+
+    changesSlot?.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-diff-toggle]');
+
+        if (button && dialog) {
+            const diff = button.nextElementSibling.cloneNode(true);
+            diff.hidden = false;
+            dialog.querySelector('[data-diff-title]').textContent = diff.dataset.path;
+            dialog.querySelector('[data-diff-body]').replaceChildren(diff);
+            dialog.showModal();
+        }
+    });
+
+    dialog?.querySelector('[data-diff-close]').addEventListener('click', () => dialog.close());
+    // A click beside the window closes it.
+    dialog?.addEventListener('click', (event) => {
+        if (event.target === dialog) {
+            dialog.close();
+        }
+    });
+
     const setStatus = (next, cost) => {
+        if (status === 'running' && next !== 'running') {
+            loadChanges();
+        }
+
         status = next;
         const running = status === 'running';
 
@@ -232,6 +274,7 @@ if (root) {
     });
 
     attachResults();
+    loadChanges();
     window.scrollTo({ top: document.body.scrollHeight });
 
     if (textarea.value) {

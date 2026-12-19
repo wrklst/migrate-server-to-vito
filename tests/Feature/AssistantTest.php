@@ -6,6 +6,9 @@ use App\Services\Assistant\AssistantClient;
 use App\Services\Assistant\ClaudeCode;
 use App\Services\Assistant\Clients;
 use App\Services\Assistant\Runner;
+use App\Services\Assistant\WorkingTree;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Process;
 
 beforeEach(function () {
     chmod(base_path('tests/Fixtures/fake-claude.php'), 0755);
@@ -249,3 +252,41 @@ class EchoClient implements AssistantClient
         return [];
     }
 }
+
+test('a change to a file is shown as a diff, in the prompt and in the tool call', function () {
+    $conversation = AssistantConversation::start('x');
+    $input = ['file_path' => base_path('app/Example.php'), 'old_string' => "return 1;\n", 'new_string' => "return 2;\n<script>alert(1)</script>"];
+    AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'permission', 'status' => AssistantEvent::PENDING, 'payload' => [
+        'request_id' => 'r-1', 'tool' => 'Edit', 'input' => $input, 'description' => null, 'blocked_path' => null, 'suggestions' => [],
+    ]]);
+    AssistantEvent::query()->create(['conversation_id' => $conversation->id, 'kind' => 'tool_use', 'payload' => ['id' => 't-1', 'name' => 'Write', 'input' => ['file_path' => base_path('new.txt'), 'content' => "hello\nworld"]]]);
+
+    $this->get(route('assistant.show', $conversation))->assertOk()
+        ->assertSee('app/Example.php')->assertSeeInOrder(['-', 'return 1;', '+', 'return 2;'])
+        // Code in a change is shown, never run.
+        ->assertSee('&lt;script&gt;alert(1)&lt;/script&gt;', false)->assertDontSee('<script>alert(1)</script>', false)
+        ->assertSee('new.txt')->assertSee('whole file')->assertSee('world');
+});
+
+test('the uncommitted changes of the repository are listed with their diffs', function () {
+    $repository = sys_get_temp_dir().'/assistant-tree-'.uniqid();
+    mkdir($repository);
+    $git = fn (string ...$arguments) => Process::path($repository)->run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...$arguments])->throw();
+    $git('init', '-q', '-b', 'main');
+    file_put_contents("{$repository}/a.txt", "one\n");
+    $git('add', '.');
+    $git('commit', '-q', '-m', 'first');
+    file_put_contents("{$repository}/a.txt", "two\n");
+    file_put_contents("{$repository}/b.txt", "new\n");
+
+    $changes = (new WorkingTree($repository))->changes();
+
+    expect($changes['branch'])->toBe('main')
+        ->and(array_column($changes['files'], 'status', 'path'))->toBe(['a.txt' => 'modified', 'b.txt' => 'added'])
+        ->and($changes['files'][0]['diff'])->toContain('-one')->toContain('+two')
+        ->and($changes['files'][1]['diff'])->toContain('+new');
+
+    expect((new WorkingTree(sys_get_temp_dir()))->changes())->toBeNull();
+
+    File::deleteDirectory($repository);
+});

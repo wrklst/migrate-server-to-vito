@@ -1,6 +1,8 @@
 <x-layouts.app title="Assistant" :wide="true">
     <div class="grid gap-6 lg:grid-cols-[240px_1fr]">
         <aside class="hidden lg:block">
+            {{-- Stays in place while the conversation scrolls; scrolls by itself when it is longer than the window. --}}
+            <div class="sticky top-[80px] max-h-[calc(100vh-96px)] overflow-y-auto pb-4">
             <a href="{{ route('assistant.index', ['new' => 1]) }}" class="flex h-9 items-center gap-2 rounded-lg border border-stone-900/12 bg-white px-3 text-sm font-medium text-stone-800 transition-colors hover:bg-stone-50">
                 <svg class="size-4 text-stone-500" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
                 New conversation
@@ -15,6 +17,11 @@
                     </a>
                 @endforeach
             </nav>
+
+            <div class="mt-8 border-t border-stone-900/8 pt-4" data-changes-slot data-url="{{ route('assistant.changes') }}">
+                <p class="text-xs text-stone-500">Changes</p>
+            </div>
+            </div>
         </aside>
 
         <section class="flex min-h-[calc(100vh-8rem)] min-w-0 flex-col" data-assistant
@@ -93,4 +100,13 @@
             </form>
         </section>
     </div>
+
+    {{-- A file's diff, wide enough to read. --}}
+    <dialog data-diff-dialog class="m-auto w-[min(1100px,92vw)] rounded-2xl border border-stone-900/8 bg-white p-0 shadow-[0_8px_24px_rgba(0,0,0,0.12)] backdrop:bg-stone-900/20">
+        <div class="flex items-center gap-3 border-b border-stone-900/8 px-5 py-3">
+            <p data-diff-title class="min-w-0 flex-1 truncate font-mono text-sm text-stone-800"></p>
+            <button type="button" data-diff-close class="rounded-lg px-2 py-1 text-sm text-stone-600 transition-colors hover:bg-stone-100 hover:text-stone-900">Close</button>
+        </div>
+        <div data-diff-body class="max-h-[75vh] overflow-auto px-5 py-3"></div>
+    </dialog>
 </x-layouts.app>

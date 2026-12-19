@@ -27,10 +27,10 @@ final class Environment
             'HOME' => $home,
             'USER' => get_current_user(),
             'LANG' => getenv('LANG') ?: 'en_US.UTF-8',
-            'PATH' => implode(':', array_unique([
-                "{$home}/.local/bin", "{$home}/Library/Application Support/Herd/bin", dirname(PHP_BINARY),
+            'PATH' => implode(':', array_unique(array_filter([
+                "{$home}/.local/bin", "{$home}/Library/Application Support/Herd/bin", dirname(PHP_BINARY), self::node($home),
                 '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
-            ])),
+            ]))),
         ];
 
         $agent = getenv('SSH_AUTH_SOCK') ?: trim((string) @shell_exec('launchctl getenv SSH_AUTH_SOCK 2>/dev/null'));
@@ -40,6 +40,26 @@ final class Environment
         }
 
         return $variables;
+    }
+
+    /**
+     * Node and npm, for building the front end: Herd installs them through its own nvm, which a shell finds through
+     * its profile and this process does not. The default version of that nvm, or else its newest.
+     */
+    private static function node(string $home): ?string
+    {
+        $nvm = "{$home}/Library/Application Support/Herd/config/nvm";
+        $default = trim((string) @file_get_contents("{$nvm}/alias/default"));
+        $versions = glob("{$nvm}/versions/node/v*/bin", GLOB_ONLYDIR) ?: [];
+        usort($versions, 'version_compare');
+
+        foreach (array_filter([$default !== '' ? "{$nvm}/versions/node/".(str_starts_with($default, 'v') ? $default : "v{$default}").'/bin' : null, end($versions) ?: null]) as $bin) {
+            if (is_executable("{$bin}/node")) {
+                return $bin;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -54,6 +74,10 @@ final class Environment
             'sees your tool calls and answers permission prompts in the browser. Keep answers short; use Markdown.',
             "The tool is in {$mode->value} mode. Read AGENTS.md and, if it exists, AGENTS.local.md before acting: their rules",
             'on what needs the user\'s word (DNS, deleting, destructive steps) hold here exactly as in a terminal.',
+            'This project is the tool itself, and you may work on its code as in a terminal: change it, run the tests',
+            '(php artisan test), the code style (vendor/bin/pint) and the build (npm run build), and php artisan migrate',
+            'for new migrations. The page shows the user your edits as diffs and the uncommitted changes next to the',
+            'conversation. Commit and push only when the user asks for it, and never with failing tests.',
             'Answer in the language of the user\'s message.',
         ]);
     }

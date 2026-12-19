@@ -18,6 +18,7 @@ Route::get('/inventory', InventoryPageController::class)->name('inventory');
 
 Route::get('/assistant', [AssistantController::class, 'index'])->name('assistant.index');
 Route::post('/assistant', [AssistantController::class, 'store'])->name('assistant.store');
+Route::get('/assistant/changes', [AssistantController::class, 'changes'])->name('assistant.changes');
 Route::get('/assistant/{conversation}', [AssistantController::class, 'show'])->name('assistant.show');
 Route::get('/assistant/{conversation}/events', [AssistantController::class, 'events'])->name('assistant.events');
 Route::post('/assistant/{conversation}/stop', [AssistantController::class, 'stop'])->name('assistant.stop');
